@@ -18,7 +18,7 @@ prices.flush()
 - **Never too big.** At most so many entries, or so much weight. The least recently used leaves first, or the least often used, or the oldest.
 - **Time to live, time to idle**, for the whole cache or for one entry. An old value can be given while a new one is computed.
 - **Tags, counters, locks, statistics**, and a function that's told what left and why.
-- **Two kinds.** `Cache` is shared by all processes. `Local` belongs to one process, and is about 10 times faster.
+- **Two kinds.** `Cache` is shared by all processes. `Local` belongs to one process, and is more than 10 times faster.
 - **Other places.** The same code can keep its entries in Redis, in files or in a database.
 
 Times are in milliseconds everywhere: `60_000` is a minute.
@@ -250,7 +250,15 @@ Who leaves when the cache is full:
 
 How often each has the answer, with 1,000 places and a million questions ([`bench/ratio.bx`](bench/ratio.bx)):
 
-RATIO
+| | Some keys are popular | The same, and a long list read once | What is popular changes | A loop over 1,500 keys |
+|---|---|---|---|---|
+| `cache.Lru` | 19.2% | 11.0% | 18.7% | 0.0% |
+| `cache.Lfu` | 29.0% | 19.1% | 23.4% | 54% to 58% |
+| `cache.Fifo` | 17.3% | 10.4% | 17.0% | 0.0% |
+| moka | 26.5% | 16.2% | 23.6% | 66.5% |
+| ristretto | 24.3% | 13.8% | 22.0% | 59.0% |
+| golang-lru 2Q | 27.6% | 18.4% | 24.6% | 44.3% |
+| golang-lru ARC | 28.8% | 19.4% | 25.9% | 0.1% |
 
 ### What one entry can say
 
@@ -434,16 +442,33 @@ A setting that makes no sense becomes the nearest that does.
 
 BinX processes share no memory. So one process, the keeper, owns the entries, and the others ask it. A question is a message there and a message back. That costs more than a lock around shared memory in Go or Rust:
 
-SPEED
+Nanoseconds for one operation, less is better. The caches have 10,000 places, and are full. "A value comes" means that another one leaves for it.
 
-- **A shared hit is about 0.5 µs here, 0.09 µs in moka and 0.025 µs in golang-lru.** What a cache mostly saves is a question to a database or to another computer, which takes far longer than any of these. For a value you read a million times per second it isn't: keep it in a `Local`, or ask for a hundred keys at once with `many`.
+| Shared by all processes | `Cache` | golang-lru | ristretto (Go) | moka (Rust) |
+|---|---|---|---|---|
+| A hit, `Int` | 507 | 24 | 42 | 84 |
+| A hit, 8 processes at once | 412 | 156 | 16 | 86 |
+| A hit, 100 keys per question (`many`) | 50 | | | |
+| A value comes, `Int` | 255 | 118 | 80 | 437 |
+| `remember`, nothing there | 2,159 | 288 with singleflight | | 970 |
+
+| For one process | `Local` | `Local`, times | `Local`, Lfu | simplelru (Go) | golang-lru | golang-lru expirable, times | lru (Rust) |
+|---|---|---|---|---|---|---|---|
+| A hit, `Int` | 33 | 93 | 130 | 16 | 24 | 53 | 6 |
+| A hit, `String` | 41 | 113 | 145 | | 34 | | 14 |
+| A value comes, `Int` | 178 | 226 | 412 | 111 | 118 | | 30 |
+| A value comes, `String` | 227 | 274 | 390 | | 149 | | 66 |
+
+Measured on an Apple M1 with 8 cores, BinX 0.1.0, Go 1.26, golang-lru 2.0.7, ristretto 2.4.2, lru 0.12 and moka 0.12: three runs, taking turns, the best of each, with a load average below 4. `binx build --unchecked` changes nothing that can be measured (507 and 512, 33 and 33). With 8 at once it's the time of all divided by all the questions. ristretto's put is only noted: it may drop a value when it's busy.
+
+- **A shared hit takes about 0.5 µs here, 0.08 µs in moka and 0.02 µs in golang-lru.** What a cache mostly saves is a question to a database or to another computer, which takes far longer than any of these. For a value you read a million times per second it isn't: keep it in a `Local`, or ask for a hundred keys at once with `many`.
 - **`Local` is close to golang-lru when it reads**, and slower when it writes. The `lru` crate is faster than both.
 - **More processors don't help a shared cache.** The keeper is one process, so it answers about 2 million questions per second, however many ask. ristretto answers more than 50 million with 8 at once.
 
 We measured the alternatives before choosing one keeper:
 
 - Entries divided over 2, 4 or 8 keepers: no faster, with 1, 8 or 64 processes asking (270 to 350 ns for the bare message). The time goes into waking the process that waits for the answer, not into the keeper's work.
-- Entries in a channel, that each process takes out, reads and puts back: 4 to 5 times faster (50 to 80 ns). But a process that's stopped while it holds them takes them along, and everybody else waits for ever. A cache must survive the processes that use it.
+- Entries in a channel, that each process takes out, reads and puts back: 4 to 5 times faster (50 to 80 ns, with 64 channels). But a process that's stopped while it holds them takes them along, and everybody else waits for ever. A cache must survive the processes that use it.
 
 `bench/run.sh` repeats all of this.
 
@@ -498,11 +523,11 @@ If you come from there:
 
 ## Tests
 
-`./test.sh` runs TESTS tests, and every line of the package must run. Among them:
+`./test.sh` runs 95 tests, and every line of the package must run. Among them:
 
 - A `Local` and golang-lru get the same million random questions, and must give the same answers, entry by entry: what is found, what leaves, and in which order. ([`golden_test.bx`](golden_test.bx))
 - Random operations with every policy, with times, weights and tags, and a check of every list inside the cache.
-- 100 processes that ask together, with computations that fail, crash, are stopped, or are forgotten meanwhile.
+- 100 processes that ask together for one value; computations that fail, crash, are stopped, take very long, or are forgotten meanwhile.
 
 `binx test --seeds 200` runs the processes in 200 other orders, with a clock that doesn't make anyone wait. `binx test --sanitize owner` checks that no process touches a value of another.
 
