@@ -1,0 +1,65 @@
+/*
+  files.bx: a cache whose entries are files, so that they outlive the program.
+
+    cd examples && binx run files.bx      twice: the second time finds them
+*/
+
+import cache
+import crypto
+import fs
+import time
+
+// Each entry is a file: when it ends (Unix ms, 0: never), then the text.
+type Files implements cache.Store {
+  folder: String
+
+  fn path(self, key: String) -> String {
+    "{self.folder}/{crypto.sha256(key.to_bytes()).hex()}"
+  }
+
+  fn get(self, key: String) -> String?! {
+    if not fs.exists(self.path(key)) {
+      return none
+    }
+    let file = fs.read(self.path(key))
+    let line = file.find("\n") ?? 0
+    let ends = file.slice(0, line).to_int() ?? 0
+    if ends > 0 and ends <= time.now().ns / 1_000_000 {
+      return none
+    }
+    file.slice(line + 1, file.len())
+  }
+
+  // Another name first: nobody reads half a file.
+  fn put(self, key: String, text: String, ms: Int) -> ! {
+    let ends = ms == 0 ? 0 : time.now().ns / 1_000_000 + ms
+    let draft = "{self.path(key)}.{time.now().ns}"
+    fs.write(draft, "{ends}\n{text}")
+    fs.rename(draft, self.path(key))
+  }
+
+  fn forget(self, key: String) -> Bool! {
+    if not fs.exists(self.path(key)) {
+      return false
+    }
+    fs.remove(self.path(key))
+    true
+  }
+
+  fn flush(self) -> ! {
+    fs.remove_all(self.folder)
+    fs.make_dir(self.folder)
+  }
+}
+
+fn main() -> ! {
+  fs.make_dir("kept")
+  let prices: cache.Cache[String, Int] = cache.on(Files("kept"))
+
+  let latte = prices.remember("latte", 60_000, fn() -> Int {
+    print("looking up")
+    525
+  })
+  print(latte)
+  print("started {cache.increment(prices, "starts", 1)} times")
+}

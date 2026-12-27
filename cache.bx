@@ -226,7 +226,7 @@ type Local[K: Key, V] {
     }
 
     if self.settings.policy == Lfu {
-      self.counts.add(cache_sketch.hash("{key}", self.seed))
+      self.counts.add(i >= 0 ? self.hashes[i] : cache_sketch.hash("{key}", self.seed))
     }
 
     if i < 0 {
@@ -557,8 +557,10 @@ type Local[K: Key, V] {
   var fn flush(self) {
     match self.tell {
       some(f) -> {
-        for e in self.entries() {
-          f(e.key, e.value, Forgotten)
+        let now = self.timed ? time.now_ms() : 0
+        for i in 0..self.keys.len() {
+          let late = self.timed and self.over(i, now)
+          f(self.keys[i], self.values[i], late ? Expired : Forgotten)
         }
       }
       none -> {}

@@ -1,0 +1,66 @@
+/*
+  local.bx: what a cache kept by one process costs, in nanoseconds. Each line is
+  "cache|what|nanoseconds". Run by run.sh.
+*/
+
+import cache
+import time
+
+let SIZE = 10_000
+let N = 5_000_000
+
+fn say(what: String, start: Int) {
+  let ns = (time.now().ns - start).to_float() / N.to_float()
+  print("{what}|{ns.fixed(1)}")
+}
+
+fn run(name: String, settings: cache.Settings) {
+  var c: cache.Local[Int, Int] = cache.local_with(settings)
+  for i in 0..SIZE {
+    c.set(i, i)
+  }
+
+  var sum = 0
+  var t = time.now().ns
+  for i in 0..N {
+    c.find(i * 7919 % SIZE)
+    sum += c.found ?? 0
+  }
+  say("{name}|Int hit", t)
+
+  t = time.now().ns
+  for i in 0..N {
+    c.set(SIZE + i, i)
+  }
+  say("{name}|Int put", t)
+
+  var names: List[String] = []
+  for i in 0..20_000 {
+    names.push("product-{i}")
+  }
+  var s: cache.Local[String, String] = cache.local_with(settings)
+  for i in 0..SIZE {
+    s.set(names[i], names[i])
+  }
+
+  t = time.now().ns
+  for i in 0..N {
+    s.find(names[i * 7919 % SIZE])
+    sum += (s.found ?? "").len()
+  }
+  say("{name}|String hit", t)
+
+  t = time.now().ns
+  for i in 0..N {
+    s.set(names[i * 7919 % 20_000], "x")
+  }
+  say("{name}|String put", t)
+
+  assert(sum > 0)
+}
+
+fn main() {
+  run("Local", cache.Settings(entries: SIZE))
+  run("Local ttl", cache.Settings(entries: SIZE, ttl: 60_000))
+  run("Local Lfu", cache.Settings(entries: SIZE, policy: cache.Lfu))
+}

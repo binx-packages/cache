@@ -113,8 +113,12 @@ fn test_flush_forgets_everything() {
   assert_eq(n.c.weight(), 0)
   assert_eq(n.read(), "a 1 forgotten, b 2 forgotten")
 
-  n.c.set("a", 3)
-  assert_eq(keys(n.c), "a")
+  n.c.put("a", 3, 1_000)
+  n.c.set("b", 4)
+  assert_eq(keys(n.c), "a b")
+  time.sleep(1_001) // nobody looked at `a` since: it's told all the same
+  n.c.flush()
+  assert_eq(n.read(), "a 3 expired, b 4 forgotten")
 
   var quiet = three(cache.Lru)
   quiet.flush()

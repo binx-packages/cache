@@ -1,0 +1,64 @@
+/*
+  ratio.bx: how often each policy has the answer, with 1000 places, for a
+  million questions of four kinds. go/ratio and rust/src/bin/ratio.rs ask the
+  other packages the same.
+*/
+
+import cache
+
+let ASKS = 1_000_000
+
+type Rng {
+  x: Int
+  n: Int = 0
+
+  var fn next(self, most: Int) {
+    self.x = self.x *% 6364136223846793005 +% 1442695040888963407
+    self.n = ((self.x >> 33) & 0x7FFFFFFF) % most
+  }
+}
+
+fn trace(kind: Int) -> List[Int] {
+  var r = Rng(7)
+  var out: List[Int] = []
+  var scan = 10_000_000
+  for i in 0..ASKS {
+    r.next(1 << 30)
+    let u = r.n.to_float() / 1073741824.0
+    var key = (u * u * u * u * 100000.0).to_int() ?? 0
+    if kind == 1 and i / 1000 % 3 == 0 {
+      scan += 1
+      key = scan
+    }
+    if kind == 2 {
+      key += i / 100
+    }
+    if kind == 3 {
+      key = i % 1500
+    }
+    out.push(key)
+  }
+  out
+}
+
+fn main() {
+  for p in [cache.Lru, cache.Lfu, cache.Fifo] {
+    var line = match p {
+      Lru -> "Lru   "
+      Lfu -> "Lfu   "
+      Fifo -> "Fifo  "
+    }
+    for kind in 0..4 {
+      var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 1_000, policy: p))
+      for key in trace(kind) {
+        c.find(key)
+        match c.found {
+          some(_) -> {}
+          none -> c.set(key, 1)
+        }
+      }
+      line += "  {(c.stats().hit_ratio() * 100.0).fixed(1)}%"
+    }
+    print(line)
+  }
+}

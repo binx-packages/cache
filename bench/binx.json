@@ -1,0 +1,6 @@
+{
+  "name": "cache_bench",
+  "dependencies": {
+    "cache": ".."
+  }
+}

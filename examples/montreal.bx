@@ -1,0 +1,59 @@
+/*
+  montreal.bx: the prices of a Montreal café, kept in memory.
+
+    cd examples && binx run montreal.bx
+*/
+
+import cache
+import time
+
+// Stands for a slow question to a database.
+fn load_price(item: String) -> Int! {
+  print("  (looking up {item})")
+  time.sleep(100)
+  match item {
+    "latte" -> 525
+    "bagel" -> 350
+    _ -> NotFound("no {item} here")
+  }
+}
+
+fn order(prices: cache.Cache[String, Int], done: Channel[Int]) -> ! {
+  done.send(prices.remember("latte", 60_000, fn() => load_price("latte")))
+}
+
+fn main() -> ! {
+  let prices: cache.Cache[String, Int] = cache.new(10_000)
+
+  print("A hundred customers order a latte:")
+  let done: Channel[Int] = channel()
+  for i in 0..100 {
+    spawn order(prices, done)
+  }
+  var sum = 0
+  for i in 0..100 {
+    sum += done.receive() ?? 0
+  }
+  print("  {sum} cents, one lookup")
+
+  print("A failure isn't kept:")
+  let tea = prices.remember("tea", 60_000, fn() => load_price("tea")) catch e {
+    print("  {e.message}")
+    0
+  }
+  print("  {tea}, in the cache: {prices.has("tea")}")
+
+  print("Forget what goes together:")
+  let bakery = prices.tags(["bakery"])
+  bakery.put("bagel", 350, 60_000)
+  bakery.put("croissant", 425, 60_000)
+  bakery.flush()
+  print("  {prices.keys().join(", ")}")
+
+  print("Count together:")
+  cache.increment(prices, "sold", 100)
+  print("  {cache.increment(prices, "sold", 1)} sold")
+
+  let s = prices.stats()
+  print("{s.hits} hits, {s.misses} misses, {s.shared} answers from another's lookup")
+}

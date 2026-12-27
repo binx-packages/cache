@@ -1,0 +1,6 @@
+{
+  "name": "cache_examples",
+  "dependencies": {
+    "cache": ".."
+  }
+}

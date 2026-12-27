@@ -1,0 +1,9 @@
+cache, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+testdata/lru.go and the programs in bench/ use these packages, which are
+downloaded when you run them and aren't part of this repository: golang-lru
+(Mozilla Public License 2.0), ristretto (Apache License 2.0), golang.org/x/sync
+(BSD 3-Clause), lru (MIT) and moka (MIT or Apache License 2.0).

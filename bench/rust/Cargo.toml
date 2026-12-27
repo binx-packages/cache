@@ -1,0 +1,12 @@
+[package]
+name = "cachebench"
+default-run = "cachebench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+moka = { version = "0.12", features = ["sync"] }
+lru = "0.12"
+
+[profile.release]
+lto = true

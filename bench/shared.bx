@@ -1,0 +1,73 @@
+/*
+  shared.bx: what the cache shared by all processes costs, in nanoseconds. Each
+  line is "cache|what|nanoseconds". Run by run.sh.
+*/
+
+import cache
+import time
+
+let SIZE = 10_000
+let N = 2_000_000
+
+fn say(what: String, start: Int) {
+  let ns = (time.now().ns - start).to_float() / N.to_float()
+  print("Cache|{what}|{ns.fixed(1)}")
+}
+
+fn read(c: cache.Cache[Int, Int], n: Int, done: Channel[Int]) {
+  var sum = 0
+  for i in 0..n {
+    sum += c.get(i * 7919 % SIZE) ?? 0
+  }
+  done.send(sum)
+}
+
+fn main() -> ! {
+  let c: cache.Cache[Int, Int] = cache.new(SIZE)
+  for i in 0..SIZE {
+    c.set(i, i)
+  }
+
+  var sum = 0
+  var t = time.now().ns
+  for i in 0..N {
+    sum += c.get(i * 7919 % SIZE) ?? 0
+  }
+  say("Int hit", t)
+
+  t = time.now().ns
+  let done: Channel[Int] = channel()
+  for i in 0..8 {
+    spawn read(c, N / 8, done)
+  }
+  for i in 0..8 {
+    sum += done.receive() ?? 0
+  }
+  say("Int hit, 8 at once", t)
+
+  // A hundred keys in one question.
+  var keys: List[Int] = []
+  for i in 0..100 {
+    keys.push(i)
+  }
+  t = time.now().ns
+  for i in 0..N / 100 {
+    sum += c.many(keys).len()
+  }
+  say("Int hit, 100 keys per question", t)
+
+  t = time.now().ns
+  for i in 0..N {
+    c.set(SIZE + i, i)
+  }
+  sum += c.len()
+  say("Int put", t)
+
+  t = time.now().ns
+  for i in 0..N {
+    sum += c.remember(N * 2 + i, 60_000, fn() => i)
+  }
+  say("remember, a miss", t)
+
+  assert(sum > 0)
+}
