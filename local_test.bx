@@ -375,6 +375,26 @@ fn test_a_sweep_frees_expired_entries() {
   assert_eq(n.c.len(), 1)
 }
 
+// A sweep leaves nothing that ended before the moment it looks for, also when
+// it has to tidy its own lists. The clock starts at another place each time.
+fn test_a_sweep_is_never_late() {
+  for start in 0..17 {
+    time.sleep(3)
+    var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 0, sweep: 50))
+    for i in 0..100 {
+      c.put("{i}", i, 100 + i)
+    }
+    for i in 0..50 {
+      c.forget("{i * 2}")
+    }
+    time.sleep(160)
+    c.sweep()
+    time.sleep(100)
+    c.sweep()
+    assert_eq(c.len(), 0)
+  }
+}
+
 fn test_a_sweep_after_a_long_time() {
   var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 0, sweep: 1))
   c.put(1, 1, 5)

@@ -200,6 +200,7 @@ type Local[K: Key, V] {
   sweeps: Map[Int, List[Int]] = {} // the entries each sweep looks at
   listed: Int = 0                  // how many are in `sweeps`
   swept: Int = 0                   // the last sweep
+  sweeping: Bool = false           // one is going on
 
   tagged: Map[String, Map[K, Bool]] = {}
   tags_of: Map[K, List[String]] = {}
@@ -923,7 +924,8 @@ type Local[K: Key, V] {
     self.listed += 1
 
     // Mostly entries that left, or were listed twice: once more, without them.
-    if self.listed > self.keys.len() * 4 + 64 {
+    // Not during a sweep: what it still has to look at would wait for the next one.
+    if not self.sweeping and self.listed > self.keys.len() * 4 + 64 {
       self.sweeps = {}
       self.listed = 0
       self.due = List.filled(self.keys.len(), 0)
@@ -959,6 +961,7 @@ type Local[K: Key, V] {
       }
     }
     self.swept = last
+    self.sweeping = true
 
     for s in todo {
       let entries = self.sweeps[s] ?? []
@@ -978,6 +981,7 @@ type Local[K: Key, V] {
         }
       }
     }
+    self.sweeping = false
   }
 
   // ------------------------------------------------ tags
