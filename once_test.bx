@@ -229,6 +229,101 @@ fn test_the_wait_for_a_long_computation() {
   assert_eq(sum(calls), 1)
 }
 
+// Who waits longer than `wait` asks again. Its first question must not get the
+// turn: nobody listens to that answer any more.
+fn test_a_crash_after_a_long_wait() {
+  let c: cache.Cache[String, Int] = cache.with(cache.Settings(wait: 100))
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  spawn ask(c, fn() -> Int {
+    calls.send(1)
+    time.sleep(1_000)
+    panic("a mistake")
+  }, out)
+  let _ = calls.receive()
+
+  for i in 0..3 {
+    spawn ask(c, fn() -> Int {
+      calls.send(1)
+      time.sleep(300)
+      525
+    }, out)
+  }
+  for i in 0..3 {
+    assert_eq(out.receive_within(20_000).value() ?? Seen(0), Seen(525))
+  }
+  assert_eq(sum(calls), 1)
+}
+
+fn hurry(c: cache.Cache[String, Int], done: Channel[Bool]) {
+  let _ = c.remember_with("latte", cache.Keep(ttl: 1), fn() => 1)
+  done.send(true)
+  time.sleep(30_000) // it lives on
+}
+
+// One that lost its patience is out of the line, and doesn't hold it up.
+fn test_out_of_patience_is_out_of_the_line() {
+  let impatient: cache.Cache[String, Int] = cache.with(cache.Settings(patience: 300))
+  let c: cache.Cache[String, Int] = cache.Cache(cache.Settings(), impatient.inbox, impatient.errands)
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  let done: Channel[Bool] = channel()
+  spawn ask(c, fn() -> Int {
+    calls.send(1)
+    time.sleep(1_000)
+    panic("a mistake")
+  }, out)
+  let _ = calls.receive()
+
+  let first = spawn hurry(impatient, done)
+  time.sleep(100)
+  spawn ask(c, fn() => 525, out)
+  let _ = done.receive()
+  assert_eq(out.receive_within(3_000).value() ?? Seen(0), Seen(525))
+  first.stop()
+}
+
+fn inside(c: cache.Cache[String, Int], out: Channel[Int]) {
+  let n = c.remember("a", 60_000, fn() -> Int! {
+    c.remember("a", 60_000, fn() => 7)
+  })
+  out.send(n ?? 0)
+}
+
+// The turn came when its asker had stopped waiting: the next one gets it.
+fn test_a_turn_given_too_late() {
+  let c = latte()
+  let first: Channel[cache.Turn[Int]] = channel()
+  let second: Channel[cache.Turn[Int]] = channel()
+  let third: Channel[cache.Turn[Int]] = channel()
+  let us = process.current()
+  c.errands.send(cache.Lead("latte", 1, us, false, first))
+  c.errands.send(cache.Lead("latte", 2, us, false, second))
+  c.errands.send(cache.Quit("latte", 1))
+  c.errands.send(cache.Quit("latte", 2))
+  c.errands.send(cache.Lead("latte", 3, us, false, third))
+  for i in 0..5 {
+    c.inbox.send(cache.Fetch)
+  }
+
+  for answers in [first, second, third] {
+    let turn = answers.receive() ?? cache.Busy
+    match turn {
+      Yours(_) -> {}
+      _ -> panic("nobody has the turn")
+    }
+  }
+}
+
+// A computation that asks for its own key waits for itself: patience ends it.
+fn test_remember_inside_itself() {
+  let c: cache.Cache[String, Int] = cache.with(cache.Settings(patience: 200))
+  let out: Channel[Int] = channel()
+  spawn inside(c, out)
+  assert_eq(out.receive_within(20_000).value() ?? 0, 7)
+  assert_eq(c.get("a") ?? 0, 7)
+}
+
 // ================================================================ remember for ever, and with more
 
 fn test_remember_forever_and_with() -> ! {

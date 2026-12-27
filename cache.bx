@@ -1151,7 +1151,8 @@ enum Ask[K: Key, V] {
   and copies what it could otherwise hand over: `get` shouldn't pay for that.
 */
 enum Errand[K: Key, V] {
-  Lead(key: K, who: Process, refresh: Bool, answer: Channel[Turn[V]])
+  Quit(key: K, asker: Int) // it doesn't wait any longer for its last Lead
+  Lead(key: K, asker: Int, who: Process, refresh: Bool, answer: Channel[Turn[V]])
   Change(key: K, start: V, keep: Keep, change: fn(V) -> V, answer: Channel[Got[V]])
   Listen(left: Channel[Leaver[K, V]])
 }
@@ -1173,12 +1174,14 @@ type Memo[K: Key, V] {
 // One computation, and who waits for it.
 type Flight[K: Key, V] {
   key: K
+  asker: Int // the question that got the turn
   who: Process
   waiting: List[Waiter[V]] = []
   watch: Process? = none // tells when `who` ends, once somebody waits
 }
 
 type Waiter[V] {
+  asker: Int
   who: Process
   answer: Channel[Turn[V]]
 }
@@ -1453,7 +1456,9 @@ type Keeper[K: Key, V] {
 
   private var fn run(self, errand: Errand[K, V]) {
     match errand {
-      Lead(key, who, refresh, answer) -> self.lead(key, Waiter(who, answer), refresh)
+      Lead(key, asker, who, refresh, answer) -> self.lead(key, Waiter(asker, who, answer), refresh)
+
+      Quit(key, asker) -> self.quit(key, asker)
 
       Change(key, start, keep, change, answer) -> {
         self.flying.remove(key)
@@ -1500,13 +1505,16 @@ type Keeper[K: Key, V] {
       some(f) -> {
         var flight = f
         if flight.who.ended() and flight.waiting.len() == 0 {
+          flight.asker = asker.asker
           flight.who = asker.who
+          flight.watch = none // it watched the other one
           asker.answer.send(Yours(id))
         } else if refresh {
           asker.answer.send(Busy)
         } else {
-          if flight.waiting.len() == 0 {
-            flight.watch = spawn mind(flight.who, self.inbox, id)
+          match flight.watch {
+            some(_) -> {}
+            none -> flight.watch = spawn mind(flight.who, self.inbox, id)
           }
           flight.waiting.push(asker)
         }
@@ -1515,7 +1523,7 @@ type Keeper[K: Key, V] {
 
       none -> {
         self.last_flight += 1
-        self.flights[self.last_flight] = Flight(key, asker.who)
+        self.flights[self.last_flight] = Flight(key, asker.asker, asker.who)
         self.flying[key] = self.last_flight
         asker.answer.send(Yours(self.last_flight))
         self.clear_flights()
@@ -1603,12 +1611,32 @@ type Keeper[K: Key, V] {
     }
   }
 
-  // The process that computed ended without a value: the next one computes.
+  // The process that computed ended without a value.
   private var fn gone(self, id: Int) {
     match self.flights[id] {
+      some(f) -> if f.who.ended() {
+        self.next_turn(id)
+      }
+      none -> {}
+    }
+  }
+
+  // The next one who waits computes.
+  private var fn next_turn(self, id: Int) {
+    match self.flights[id] {
       some(f) -> {
+        if f.waiting.len() == 0 {
+          self.land(id)
+          return
+        }
+        match f.watch {
+          some(p) -> p.stop()
+          none -> {}
+        }
+
         var flight = f
         let next = flight.waiting.remove_at(0)
+        flight.asker = next.asker
         flight.who = next.who
         flight.watch = none
         if flight.waiting.len() > 0 {
@@ -1618,6 +1646,30 @@ type Keeper[K: Key, V] {
         next.answer.send(Yours(id))
       }
       none -> {}
+    }
+  }
+
+  // `asker` waits no longer for `key`: it asks again, or computes for itself.
+  // Nothing may be left of its question, or the turn could go to it and stop there.
+  private var fn quit(self, key: K, asker: Int) {
+    for id in self.flights.keys() {
+      match self.flights[id] {
+        some(f) -> if f.key == key {
+          if f.asker == asker {
+            self.next_turn(id)
+          } else {
+            var flight = f
+            for i in 0..f.waiting.len() {
+              if f.waiting[i].asker == asker {
+                flight.waiting.remove_at(i)
+                self.flights[id] = flight
+                break
+              }
+            }
+          }
+        }
+        none -> {}
+      }
     }
   }
 
@@ -1895,8 +1947,10 @@ type Cache[K: Key, V] {
     Changes the value of `key`: `change` gets the value, or none, and gives
     the new one, or none to forget it. Nobody else's change is lost: when the
     value changed meanwhile, `change` is called again with the newer one.
-    The entry keeps the time it had. Gives what is there afterwards.
+    The entry keeps the time and the tags it had (with a store, it gets
+    `Settings.ttl` and no tags). Gives what is there afterwards.
   */
+  @ignorable
   fn update(self, key: K, change: fn(V?) -> V?) -> V? {
     match self.far {
       some(_) -> return self.alone(key, fn() -> V? {
@@ -2196,17 +2250,21 @@ type Cache[K: Key, V] {
   fn turn(self, key: K, refresh: Bool) -> Turn[V] {
     let patience = self.settings.patience
     let start = time.now_ms()
+    let asker = math.random_int(1, MOST)
 
     while true {
       let answer: Channel[Turn[V]] = channel()
-      self.errands.send(Lead(key, process.current(), refresh, answer))
+      self.errands.send(Lead(key, asker, process.current(), refresh, answer))
       self.inbox.send(Fetch)
 
       let left = start + patience - time.now_ms()
       let wait = patience > 0 and left < self.settings.wait ? left : self.settings.wait
       match answer.receive_within(wait).value() {
         some(t) -> return t
-        none -> {}
+        none -> {
+          self.errands.send(Quit(key, asker))
+          self.inbox.send(Fetch)
+        }
       }
 
       // Out of patience: this process computes for itself. Else it asks
