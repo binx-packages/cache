@@ -290,6 +290,49 @@ fn inside(c: cache.Cache[String, Int], out: Channel[Int]) {
   out.send(n ?? 0)
 }
 
+// The one that computed has ended, and its value is still on its way.
+fn test_an_end_does_not_overtake_its_value() {
+  var given = 0
+  for i in 0..50 {
+    let c = latte()
+    let first: Channel[cache.Turn[Int]] = channel()
+    let gone = spawn nothing()
+    let _ = gone.wait()
+    c.errands.send(cache.Lead("latte", 1, gone, false, first))
+    c.inbox.send(cache.Fetch)
+    match first.receive() ?? cache.Busy {
+      Yours(id) -> {
+        let second: Channel[cache.Turn[Int]] = channel()
+        c.errands.send(cache.Lead("latte", 2, process.current(), false, second))
+        c.inbox.send(cache.Fetch)
+        c.inbox.send(cache.Finish("latte", id, 525, cache.Keep(), 0, true))
+        match second.receive() ?? cache.Busy {
+          Here(v) -> given += v
+          Yours(_) -> {} // the keeper was faster than our Finish
+          _ -> panic("no answer")
+        }
+      }
+      _ -> panic("nobody else asked")
+    }
+  }
+  assert(given > 0)
+}
+
+fn nothing() {}
+
+// After a memory limit the cache starts again, and old computations still end.
+// Their number says nothing any more: it must not be another one's.
+fn test_a_value_from_before_a_new_start() {
+  let a = latte()
+  let b = latte()
+  let first = cache.flight_of(a.turn("latte", false))
+  let other = cache.flight_of(b.turn("mocha", false))
+  assert(first != other)
+
+  b.inbox.send(cache.Finish("latte", first, 525, cache.Keep(), 0, true))
+  assert_eq(b.keys(), [])
+}
+
 // The turn came when its asker had stopped waiting: the next one gets it.
 fn test_a_turn_given_too_late() {
   let c = latte()

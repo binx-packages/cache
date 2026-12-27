@@ -1207,7 +1207,7 @@ type Keeper[K: Key, V] {
 
   flights: Map[Int, Flight[K, V]] = {}
   flying: Map[K, Int] = {}         // the flight whose value will be kept
-  last_flight: Int = 0
+  last_flight: Int
   tag_cuts: Map[String, Int] = {}  // flights up to this one started before the tag was forgotten
   landed: List[Waiter[V]] = []     // who waited for the last flight that ended
   many_flights: Int = 64           // at so many, the ones nobody will finish are dropped
@@ -1504,14 +1504,11 @@ type Keeper[K: Key, V] {
     match self.flights[id] {
       some(f) -> {
         var flight = f
-        if flight.who.ended() and flight.waiting.len() == 0 {
-          flight.asker = asker.asker
-          flight.who = asker.who
-          flight.watch = none // it watched the other one
-          asker.answer.send(Yours(id))
-        } else if refresh {
+        if refresh and not flight.who.ended() {
           asker.answer.send(Busy)
         } else {
+          // Also when `who` has ended: its value may be on its way, and `mind`
+          // says after that value that it's gone.
           match flight.watch {
             some(_) -> {}
             none -> flight.watch = spawn mind(flight.who, self.inbox, id)
@@ -1559,7 +1556,7 @@ type Keeper[K: Key, V] {
   private fn is_current(self, id: Int) -> Bool {
     match self.flights[id] {
       some(f) -> self.is_current_of(f.key, id)
-      none -> true
+      none -> id == 0 // computed without a turn; or from before a new start
     }
   }
 
@@ -1761,7 +1758,14 @@ private fn keep[K: Key, V](inbox: Channel[Ask[K, V]], errands: Channel[Errand[K,
   // The askers settle times and weights: here, no time is no time.
   var s = settings
   s.ttl = 0
-  var k: Keeper[K, V] = Keeper(inbox: inbox, errands: errands, shelf: local_with(s), memo: memo)
+  var k: Keeper[K, V] = Keeper(
+    inbox: inbox,
+    errands: errands,
+    shelf: local_with(s),
+    memo: memo,
+    // Not from 0: values from before a new start have numbers too.
+    last_flight: math.random_int(1, MOST)
+  )
   k.begin()
 
   var heard = 0
