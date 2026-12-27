@@ -72,6 +72,7 @@ type Settings {
   inbox: Int = 1_000    // questions waiting for the keeper; then the askers wait
   wait: Int = 5_000     // no answer from the keeper for so long: as if missing
   patience: Int = 0     // waits so long for another's computation; 0: no limit
+  urgent: Bool = false  // the keeper goes before other processes (process.High)
   memory: String = ""   // the keeper's own memory limit ("512 MB"); "": as its starter
   near: Int = 0         // with a store: entries stay in memory for so long; 0: never
   prefix: String = ""   // with a store: written before every key
@@ -117,7 +118,7 @@ type Stats {
 type Entry[K: Key, V] {
   key: K
   value: V
-  version: Int = 0 // which writing it's from: a later one has a higher number
+  version: Int // which writing it's from: a later one has a higher number
 }
 
 // ================================================================ Local
@@ -125,6 +126,7 @@ type Entry[K: Key, V] {
 let WINDOW = 0 // the only line of Lru and Fifo; the newcomers of Lfu
 let TRIAL = 1  // Lfu: out of the window, and not asked for since
 let PROVEN = 2 // Lfu: asked for again
+let LINES = [1, 2, 0] // the order in which they lose entries
 
 // Longer times and heavier weights count as this: sums of them still fit.
 let MOST = 1_000_000_000_000_000
@@ -157,11 +159,15 @@ type Local[K: Key, V] {
   settings: Settings
   weigh: (fn(K, V) -> Int)? = none
   tell: (fn(K, V, Why))? = none
-  did: Stats = Stats()
+  plain: Bool       // Lru, and no entry has a time
 
   found: V? = none  // what the last `find`, `take` or `remember` found
   old: Bool = false // whether it's older than its `fresh`
-  version: Int = 0  // and which writing it's from
+  version: Int = 0  // after `look`: which writing it's from
+
+  hits: Int = 0
+  misses: Int = 0
+  did: Stats = Stats() // everything else it counts
 
   index: Map[K, Int] = {}
   keys: List[K] = []
@@ -197,12 +203,26 @@ type Local[K: Key, V] {
 
   tagged: Map[String, Map[K, Bool]] = {}
   tags_of: Map[K, List[String]] = {}
+  no_tags: List[String] = []
 
   // ------------------------------------------------ asking
 
   // Looks `key` up: the value is in `found`, or none. Counts as a use.
   var fn find(self, key: K) {
     let i = self.index[key] ?? -1
+
+    // Most caches: Lru, without times.
+    if self.plain and i >= 0 {
+      self.hits += 1
+      let place = self.window.log.len()
+      self.at[i] = place * 4
+      self.window.log.push(i)
+      if place >= self.window.room {
+        self.tidy(WINDOW)
+      }
+      self.found = self.values[i]
+      return
+    }
 
     if self.settings.policy == Lfu {
       self.counts.add(cache_sketch.hash("{key}", self.seed))
@@ -224,16 +244,14 @@ type Local[K: Key, V] {
       self.old = self.stales[i] > 0 and self.stales[i] <= now
     }
 
-    self.did.hits += 1
+    self.hits += 1
     self.used(i)
-    self.version = self.versions[i]
     self.found = self.values[i]
   }
 
   private var fn miss(self) {
-    self.did.misses += 1
+    self.misses += 1
     self.old = false
-    self.version = 0
     self.found = none
   }
 
@@ -294,10 +312,17 @@ type Local[K: Key, V] {
 
   // The key of the entry that would leave next, if one had to.
   fn next_out(self) -> K? {
-    match self.in_order().first() {
-      some(i) -> self.keys[i]
-      none -> none
+    let now = self.timed ? time.now_ms() : 0
+    for l in LINES {
+      let line = self.line(l)
+      for p in line.head..line.log.len() {
+        let i = line.log[p]
+        if self.stands(i, p, l) and not (self.timed and self.over(i, now)) {
+          return self.keys[i]
+        }
+      }
     }
+    none
   }
 
   // As `find`, but it doesn't count as a use. `version` is 0 when it isn't there.
@@ -311,6 +336,8 @@ type Local[K: Key, V] {
 
   fn stats(self) -> Stats {
     var s = self.did
+    s.hits = self.hits
+    s.misses = self.misses
     s.entries = self.len()
     s.weight = self.weight()
     s
@@ -319,7 +346,7 @@ type Local[K: Key, V] {
   private fn in_order(self) -> List[Int] {
     let now = self.timed ? time.now_ms() : 0
     var out: List[Int] = []
-    for l in (self.settings.policy == Lfu ? [TRIAL, PROVEN, WINDOW] : [WINDOW]) {
+    for l in LINES {
       let line = self.line(l)
       for p in line.head..line.log.len() {
         let i = line.log[p]
@@ -340,21 +367,29 @@ type Local[K: Key, V] {
       self.forget(key)
       return
     }
-    self.put_with(key, value, Keep(ttl: ms))
+    self.put_plain(key, value, capped(ms), weight_of(self.settings, self.weigh, key, value, 0))
   }
 
   // Keeps `value` for the cache's own time (`Settings.ttl`).
   var fn set(self, key: K, value: V) {
-    self.put_with(key, value, Keep())
+    self.put_plain(key, value, self.settings.ttl, weight_of(self.settings, self.weigh, key, value, 0))
   }
 
   // Keeps `value` until its room is needed.
   var fn forever(self, key: K, value: V) {
-    self.put_with(key, value, Keep(ttl: FOREVER))
+    self.put_plain(key, value, 0, weight_of(self.settings, self.weigh, key, value, 0))
   }
 
+  // Keeps `value` as `keep` says: times, weight, tags.
   var fn put_with(self, key: K, value: V, keep: Keep) {
-    self.place(key, value, settled(self.settings, self.weigh, key, value, keep))
+    let k = settled(self.settings, self.weigh, key, value, keep)
+    self.place(key, value, k.ttl, k.idle, k.fresh, k.weight, k.tags)
+    self.sweep()
+  }
+
+  // `ttl` is 0 for no end, and the weight is known.
+  var fn put_plain(self, key: K, value: V, ttl: Int, weight: Int) {
+    self.place(key, value, ttl, self.settings.idle, 0, weight, self.no_tags)
     self.sweep()
   }
 
@@ -373,9 +408,13 @@ type Local[K: Key, V] {
 
   // The time of `key` starts again: `ms` from now.
   var fn touch(self, key: K, ms: Int) {
+    if ms <= 0 {
+      self.forget(key)
+      return
+    }
     let i = self.index[key] ?? -1
     if i >= 0 and self.has(key) {
-      self.times(i, Keep(ttl: capped(ms), idle: self.timed ? self.idles[i] : 0))
+      self.times(i, capped(ms), self.timed ? self.idles[i] : 0, 0)
     }
   }
 
@@ -398,8 +437,8 @@ type Local[K: Key, V] {
     self.settle()
   }
 
-  // `keep` is settled: each setting has its final value.
-  private var fn place(self, key: K, value: V, keep: Keep) {
+  // Every time and weight has its final value; 0 is no time.
+  private var fn place(self, key: K, value: V, ttl: Int, idle: Int, fresh: Int, weight: Int, tags: List[String]) {
     self.did.puts += 1
     self.writes += 1
 
@@ -408,7 +447,7 @@ type Local[K: Key, V] {
     let i = self.index[key] ?? -1
 
     // Heavier than the whole cache.
-    if max > 0 and keep.weight > max {
+    if max > 0 and weight > max {
       if i >= 0 {
         self.drop(i, Replaced)
       }
@@ -417,18 +456,20 @@ type Local[K: Key, V] {
     }
 
     if i >= 0 {
-      self.replace(i, value, keep)
+      self.replace(i, value, ttl, idle, fresh, weight, tags)
       return
     }
 
     // A newcomer often takes the place of the entry that leaves for it.
     if self.settings.policy != Lfu {
-      while (most > 0 and self.keys.len() >= most) or (max > 0 and self.sizes[WINDOW] + keep.weight > max) {
+      while (most > 0 and self.keys.len() >= most) or (max > 0 and self.sizes[WINDOW] + weight > max) {
         self.look_out(WINDOW)
         let out = self.next
-        if self.keys.len() == most and (max == 0 or self.sizes[WINDOW] - self.weights[out] + keep.weight <= max) {
+        if self.keys.len() == most and (max == 0 or self.sizes[WINDOW] - self.weights[out] + weight <= max) {
           self.clear(out, Evicted)
-          self.fill(out, key, value, keep)
+          self.fill(out, key, value, weight)
+          self.times(out, ttl, idle, fresh)
+          self.retag(key, tags)
           return
         }
         self.drop(out, Evicted)
@@ -452,20 +493,23 @@ type Local[K: Key, V] {
       self.stales.push(0)
       self.due.push(0)
     }
-    self.fill(self.keys.len() - 1, key, value, keep)
+    let new = self.keys.len() - 1
+    self.fill(new, key, value, weight)
+    self.times(new, ttl, idle, fresh)
+    self.retag(key, tags)
     self.settle()
   }
 
-  private var fn replace(self, i: Int, value: V, keep: Keep) {
+  private var fn replace(self, i: Int, value: V, ttl: Int, idle: Int, fresh: Int, weight: Int, tags: List[String]) {
     let late = self.timed and self.over(i, time.now_ms())
     self.leaves(self.keys[i], self.values[i], late ? Expired : Replaced)
 
-    self.sizes[self.at[i] & 3] += keep.weight - self.weights[i]
-    self.weights[i] = keep.weight
+    self.sizes[self.at[i] & 3] += weight - self.weights[i]
+    self.weights[i] = weight
     self.values[i] = value
     self.versions[i] = self.writes
-    self.times(i, keep)
-    self.retag(self.keys[i], keep.tags)
+    self.times(i, ttl, idle, fresh)
+    self.retag(self.keys[i], tags)
 
     if self.settings.policy == Lfu {
       self.counts.add(self.hashes[i])
@@ -474,17 +518,15 @@ type Local[K: Key, V] {
     self.settle()
   }
 
-  // Writes a new entry at the place `i`.
-  private var fn fill(self, i: Int, key: K, value: V, keep: Keep) {
+  // Writes a new entry at the place `i`. Its times and tags come after.
+  private var fn fill(self, i: Int, key: K, value: V, weight: Int) {
     self.index[key] = i
     self.keys[i] = key
     self.values[i] = value
-    self.weights[i] = keep.weight
+    self.weights[i] = weight
     self.versions[i] = self.writes
-    self.sizes[WINDOW] += keep.weight
+    self.sizes[WINDOW] += weight
     self.enter(i, WINDOW)
-    self.times(i, keep)
-    self.retag(key, keep.tags)
   }
 
   // ------------------------------------------------ leaving
@@ -525,6 +567,9 @@ type Local[K: Key, V] {
       settings: self.settings,
       weigh: self.weigh,
       tell: self.tell,
+      plain: self.settings.policy == Lru,
+      hits: self.hits,
+      misses: self.misses,
       did: self.did,
       writes: self.writes,
       window_room: self.window_room,
@@ -555,6 +600,8 @@ type Local[K: Key, V] {
   }
 
   var fn reset_stats(self) {
+    self.hits = 0
+    self.misses = 0
     self.did = Stats()
   }
 
@@ -577,7 +624,7 @@ type Local[K: Key, V] {
     self.index.remove(key)
     self.sizes[self.at[i] & 3] -= self.weights[i]
     self.at[i] = -1
-    self.retag(key, [])
+    self.retag(key, self.no_tags)
   }
 
   // Entry `i` leaves, and the last one takes its place.
@@ -692,19 +739,31 @@ type Local[K: Key, V] {
 
   // The first entry of the line `l` goes in `next`, or -1.
   private var fn look_out(self, l: Int) {
-    let line = self.line(l)
-    var p = line.head
-    let end = line.log.len()
-    while p < end and not self.stands(line.log[p], p, l) {
+    match l {
+      0 -> {
+        let p = self.first_place(self.window.log, self.window.head, 0)
+        self.window.head = p
+        self.next = p < self.window.log.len() ? self.window.log[p] : -1
+      }
+      1 -> {
+        let p = self.first_place(self.trial.log, self.trial.head, 1)
+        self.trial.head = p
+        self.next = p < self.trial.log.len() ? self.trial.log[p] : -1
+      }
+      _ -> {
+        let p = self.first_place(self.proven.log, self.proven.head, 2)
+        self.proven.head = p
+        self.next = p < self.proven.log.len() ? self.proven.log[p] : -1
+      }
+    }
+  }
+
+  private fn first_place(self, log: List[Int], head: Int, l: Int) -> Int {
+    var p = head
+    while p < log.len() and not self.stands(log[p], p, l) {
       p += 1
     }
-    self.next = p < end ? line.log[p] : -1
-
-    match l {
-      0 -> self.window.head = p
-      1 -> self.trial.head = p
-      _ -> self.proven.head = p
-    }
+    p
   }
 
   private var fn move(self, i: Int, l: Int) {
@@ -818,13 +877,14 @@ type Local[K: Key, V] {
   }
 
   // Entry `i` starts its time now.
-  private var fn times(self, i: Int, keep: Keep) {
+  private var fn times(self, i: Int, ttl: Int, idle: Int, fresh: Int) {
     if not self.timed {
-      if keep.ttl == 0 and keep.idle == 0 and keep.fresh == 0 {
+      if ttl == 0 and idle == 0 and fresh == 0 {
         return
       }
       let n = self.keys.len()
       self.timed = true
+      self.plain = false
       self.ends = List.filled(n, 0)
       self.idles = List.filled(n, 0)
       self.asked = List.filled(n, 0)
@@ -834,10 +894,10 @@ type Local[K: Key, V] {
     }
 
     let now = time.now_ms()
-    self.ends[i] = keep.ttl > 0 ? now + keep.ttl : 0
-    self.idles[i] = keep.idle
+    self.ends[i] = ttl > 0 ? now + ttl : 0
+    self.idles[i] = idle
     self.asked[i] = now
-    self.stales[i] = keep.fresh > 0 ? now + keep.fresh : 0
+    self.stales[i] = fresh > 0 ? now + fresh : 0
     self.list(i)
   }
 
@@ -908,10 +968,12 @@ type Local[K: Key, V] {
       for i in entries {
         if i < self.due.len() and self.due[i] == s {
           self.due[i] = 0
-          if self.over(i, now) {
-            self.drop(i, Expired)
-          } else {
+          if not self.over(i, now) {
             self.list(i)
+          }
+          // The last entry takes the place of one that leaves: it too may be over.
+          while i < self.due.len() and self.over(i, now) {
+            self.drop(i, Expired)
           }
         }
       }
@@ -961,6 +1023,7 @@ fn local_with[K: Key, V](settings: Settings) -> Local[K, V] {
 
   var c: Local[K, V] = Local(
     settings: s,
+    plain: s.policy == Lru,
     counts: cache_sketch.make(1, 1),
     seed: math.random_int(1, MOST)
   )
@@ -971,19 +1034,26 @@ fn local_with[K: Key, V](settings: Settings) -> Local[K, V] {
 // `keep` with the cache's own settings where it says nothing.
 private fn settled[K: Key, V](s: Settings, weigh: (fn(K, V) -> Int)?, key: K, value: V, keep: Keep) -> Keep {
   var k = keep
-  if s.weight == 0 {
-    k.weight = 1
-  } else if k.weight == 0 {
-    k.weight = match weigh {
-      some(f) -> f(key, value)
-      none -> 1
-    }
-  }
-  k.weight = capped(k.weight)
+  k.weight = weight_of(s, weigh, key, value, keep.weight)
   k.ttl = capped(k.ttl == 0 ? s.ttl : k.ttl)
   k.idle = capped(k.idle == 0 ? s.idle : k.idle)
   k.fresh = capped(k.fresh)
   k
+}
+
+// What an entry weighs: `said`, or by the weighing function. 1 when the cache
+// has no limit on weight.
+private fn weight_of[K: Key, V](s: Settings, weigh: (fn(K, V) -> Int)?, key: K, value: V, said: Int) -> Int {
+  if s.weight == 0 {
+    return 1
+  }
+  if said != 0 {
+    return capped(said)
+  }
+  match weigh {
+    some(f) -> capped(f(key, value))
+    none -> 1
+  }
 }
 
 private fn capped(n: Int) -> Int {
@@ -1007,6 +1077,13 @@ type Got[V] {
   value: V? = none
   old: Bool = false
   version: Int = 0
+}
+
+// What was read from a store.
+type Read[V] {
+  value: V? = none
+  old: Bool = false
+  tags: List[String] = []
 }
 
 // Whose turn it is to compute a value.
@@ -1034,7 +1111,8 @@ enum Ask[K: Key, V] {
   Peek(key: K, answer: Channel[Got[V]])
   Time(key: K, answer: Channel[Got[Int]])
   Take(key: K, answer: Channel[Got[V]])
-  Put(key: K, value: V, keep: Keep)
+  Put(key: K, value: V, ttl: Int, weight: Int)
+  PutWith(key: K, value: V, keep: Keep)
   PutIf(key: K, value: V, keep: Keep, version: Int, answer: Channel[Bool])
   Touch(key: K, ms: Int, answer: Channel[Bool])
   Forget(key: K, answer: Channel[Bool])
@@ -1049,6 +1127,7 @@ enum Ask[K: Key, V] {
   Note(seen: Seen)
 
   Finish(key: K, flight: Int, value: V, keep: Keep, ms: Int, store: Bool)
+  Hand(flight: Int, value: V) // it was in the store after all
   Fail(flight: Int, why: Error, ms: Int)
   Gone(flight: Int) // the process that computed ended without a value
   Current(flight: Int, answer: Channel[Bool])
@@ -1098,9 +1177,11 @@ type Waiter[V] {
   answer: Channel[Turn[V]]
 }
 
+let FREE = -1
+
 type Held {
   owner: Int
-  until: Int // 0: until it's released
+  until: Int // 0: until it's released; FREE: nobody's
   waiting: List[Queued] = []
 }
 
@@ -1194,7 +1275,12 @@ type Keeper[K: Key, V] {
         answer.send(Got(self.shelf.found))
       }
 
-      Put(key, value, keep) -> {
+      Put(key, value, ttl, weight) -> {
+        self.flying.remove(key)
+        self.shelf.put_plain(key, value, ttl, weight)
+      }
+
+      PutWith(key, value, keep) -> {
         self.flying.remove(key)
         self.shelf.put_with(key, value, keep)
       }
@@ -1265,11 +1351,13 @@ type Keeper[K: Key, V] {
       ResetStats -> self.shelf.reset_stats()
 
       Note(seen) -> match seen {
-        Hit -> self.shelf.did.hits += 1
-        Miss -> self.shelf.did.misses += 1
+        Hit -> self.shelf.hits += 1
+        Miss -> self.shelf.misses += 1
       }
 
       Finish(key, flight, value, keep, ms, store) -> self.finish(key, flight, value, keep, ms, store)
+
+      Hand(flight, value) -> self.hand(flight, value)
 
       Fail(flight, why, ms) -> {
         self.shelf.did.load_failures += 1
@@ -1287,7 +1375,7 @@ type Keeper[K: Key, V] {
       Grab(name, owner, ms, queue, answer) -> self.grab(name, Queued(owner, ms, answer), queue)
 
       Renew(name, owner, ms, answer) -> {
-        var held = self.locks[name] ?? Held(0, 1)
+        var held = self.locks[name] ?? Held(0, FREE)
         let mine = held.owner == owner and not is_over(held)
         if mine {
           held.until = until(ms)
@@ -1475,6 +1563,11 @@ type Keeper[K: Key, V] {
       self.shelf.put_with(key, value, keep)
     }
 
+    self.hand(id, value)
+  }
+
+  // Everyone who waited gets the value.
+  private var fn hand(self, id: Int, value: V) {
     self.land(id)
     for w in self.landed {
       self.shelf.did.shared += 1
@@ -1527,7 +1620,7 @@ type Keeper[K: Key, V] {
   private var fn grab(self, name: String, asker: Queued, queue: Bool) {
     if self.locks.len() >= self.many_locks {
       for other in self.locks.keys() {
-        let held = self.locks[other] ?? Held(0, 1)
+        let held = self.locks[other] ?? Held(0, FREE)
         if held.waiting.len() == 0 and is_over(held) {
           self.locks.remove(other)
         }
@@ -1535,7 +1628,7 @@ type Keeper[K: Key, V] {
       self.many_locks = self.locks.len() * 2 + 64
     }
 
-    var held = self.locks[name] ?? Held(0, 1)
+    var held = self.locks[name] ?? Held(0, FREE)
     if held.waiting.len() == 0 and is_over(held) {
       self.locks[name] = Held(asker.owner, until(asker.ms))
       asker.answer.send(true)
@@ -1550,7 +1643,7 @@ type Keeper[K: Key, V] {
 
   // `owner` is done with the lock, or gave up waiting for it. 0: anybody's.
   private var fn release(self, name: String, owner: Int, answer: Channel[Bool]) {
-    var held = self.locks[name] ?? Held(0, 1)
+    var held = self.locks[name] ?? Held(0, FREE)
     let mine = (owner == 0 or held.owner == owner) and not is_over(held)
     if mine {
       self.pass_on(name)
@@ -1569,7 +1662,7 @@ type Keeper[K: Key, V] {
 
   // The lock goes to the one that waits since the longest.
   private var fn pass_on(self, name: String) {
-    var held = self.locks[name] ?? Held(0, 1)
+    var held = self.locks[name] ?? Held(0, FREE)
     if held.waiting.len() == 0 {
       self.locks.remove(name)
       return
@@ -1584,7 +1677,7 @@ type Keeper[K: Key, V] {
 }
 
 private fn is_over(held: Held) -> Bool {
-  held.until > 0 and held.until <= time.now_ms()
+  held.until == FREE or (held.until > 0 and held.until <= time.now_ms())
 }
 
 // The moment `ms` from now; 0 for never.
@@ -1603,11 +1696,13 @@ private fn keep[K: Key, V](inbox: Channel[Ask[K, V]], errands: Channel[Errand[K,
   if settings.memory != "" {
     process.limit_memory(settings.memory)
   }
+  if settings.urgent {
+    process.High.set_priority()
+  }
 
-  // The askers settle times and weights before they ask.
+  // The askers settle times and weights: here, no time is no time.
   var s = settings
   s.ttl = 0
-  s.idle = 0
   var k: Keeper[K, V] = Keeper(inbox: inbox, errands: errands, shelf: local_with(s), memo: memo)
   k.begin()
 
@@ -1732,18 +1827,18 @@ type Cache[K: Key, V] {
     if ms <= 0 {
       self.forget(key)
     } else {
-      self.put_with(key, value, Keep(ttl: ms))
+      self.put_plain(key, value, capped(ms))
     }
   }
 
   // Keeps `value` for the cache's own time (`Settings.ttl`).
   fn set(self, key: K, value: V) {
-    self.put_with(key, value, Keep())
+    self.put_plain(key, value, self.settings.ttl)
   }
 
   // Keeps `value` until its room is needed.
   fn forever(self, key: K, value: V) {
-    self.put_with(key, value, Keep(ttl: FOREVER))
+    self.put_plain(key, value, 0)
   }
 
   // Keeps `value` as `keep` says: times, weight, tags.
@@ -1751,7 +1846,15 @@ type Cache[K: Key, V] {
     let k = settled(self.settings, self.weigh, key, value, keep)
     match self.far {
       some(f) -> self.far_put(f, key, value, k)
-      none -> self.inbox.send(Put(key, value, k))
+      none -> self.inbox.send(PutWith(key, value, k))
+    }
+  }
+
+  // `ttl` is 0 for no end. The message is lighter than one with a `Keep`.
+  private fn put_plain(self, key: K, value: V, ttl: Int) {
+    match self.far {
+      some(_) -> self.put_with(key, value, Keep(ttl: ttl == 0 ? FOREVER : ttl))
+      none -> self.inbox.send(Put(key, value, ttl, weight_of(self.settings, self.weigh, key, value, 0)))
     }
   }
 
@@ -1824,16 +1927,13 @@ type Cache[K: Key, V] {
   // The time of `key` starts again: `ms` from now. False when it isn't there.
   @ignorable
   fn touch(self, key: K, ms: Int) -> Bool {
+    if ms <= 0 {
+      return self.forget(key)
+    }
     match self.far {
-      some(f) -> {
-        let there = self.far_find(f, key)
-        match there.value {
-          some(v) -> {
-            self.put(key, v, ms)
-            true
-          }
-          none -> false
-        }
+      some(f) -> self.far_touch(f, key, ms) catch e {
+        self.trouble(e)
+        false
       }
       none -> {
         let answer: Channel[Bool] = channel()
@@ -1877,11 +1977,13 @@ type Cache[K: Key, V] {
         }
         v
       }
-      none -> match self.turn(key, false) {
-        Here(v) -> v
-        Broken(e) -> return e
-        Yours(flight) -> self.compute(key, flight, keep, make)
-        Busy -> make()
+      none -> {
+        let turn = self.turn(key, false)
+        match turn {
+          Here(v) -> v
+          Broken(e) -> return e
+          _ -> self.compute(key, flight_of(turn), keep, make)
+        }
       }
     }
   }
@@ -1891,16 +1993,21 @@ type Cache[K: Key, V] {
   // Forgets `key`. False when it wasn't there.
   @ignorable
   fn forget(self, key: K) -> Bool {
-    let answer: Channel[Bool] = channel()
-    self.inbox.send(Forget(key, answer))
-    let there = self.heard(answer, false)
-
     match self.far {
-      some(f) -> f.store.forget(self.name(key)) catch e {
-        self.trouble(e)
-        false
+      some(f) -> {
+        self.cut(key)
+        let there = f.store.forget(self.name(key)) catch e {
+          self.trouble(e)
+          false
+        }
+        self.cut(key) // read again meanwhile
+        there
       }
-      none -> there
+      none -> {
+        let answer: Channel[Bool] = channel()
+        self.inbox.send(Forget(key, answer))
+        self.heard(answer, false)
+      }
     }
   }
 
@@ -1921,8 +2028,11 @@ type Cache[K: Key, V] {
   fn forget_tag(self, name: String) {
     self.inbox.send(ForgetTag(name))
     match self.far {
-      some(f) -> f.store.put(self.tag_name(name), "{math.random_int(1, MOST)}", 0) catch e {
-        self.trouble(e)
+      some(f) -> {
+        f.store.put(self.tag_name(name), "{math.random_int(1, MOST)}", 0) catch e {
+          self.trouble(e)
+        }
+        self.inbox.send(ForgetTag(name))
       }
       none -> {}
     }
@@ -1932,8 +2042,11 @@ type Cache[K: Key, V] {
   fn flush(self) {
     self.inbox.send(Flush)
     match self.far {
-      some(f) -> f.store.flush() catch e {
-        self.trouble(e)
+      some(f) -> {
+        f.store.flush() catch e {
+          self.trouble(e)
+        }
+        self.inbox.send(Flush)
       }
       none -> {}
     }
@@ -2043,11 +2156,13 @@ type Cache[K: Key, V] {
         match got.value {
           some(v) -> {
             self.inbox.send(Note(Hit))
-            self.keep_near(key, v)
+            if not got.old {
+              self.keep_near(key, v, got.tags)
+            }
           }
           none -> self.inbox.send(Note(Miss))
         }
-        got
+        Got(got.value, got.old)
       }
       none -> self.ask(key)
     }
@@ -2104,7 +2219,7 @@ type Cache[K: Key, V] {
         let got = self.far_find(f, key)
         match got.value {
           some(v) -> if not got.old {
-            self.inbox.send(Finish(key, flight, v, Keep(), 0, false))
+            self.inbox.send(Hand(flight, v))
             return v
           }
           none -> {}
@@ -2157,36 +2272,44 @@ type Cache[K: Key, V] {
     "{self.settings.prefix}#tag:{tag}"
   }
 
-  // An entry read from the store may also stay in memory for a while.
-  private fn keep_near(self, key: K, value: V) {
+  // An entry of the store may also stay in memory for a while.
+  private fn keep_near(self, key: K, value: V, tags: List[String]) {
     if self.settings.near > 0 {
-      self.inbox.send(Put(key, value, settled(self.settings, self.weigh, key, value, Keep(ttl: self.settings.near))))
+      let keep = Keep(ttl: self.settings.near, tags: tags)
+      self.inbox.send(PutWith(key, value, settled(self.settings, self.weigh, key, value, keep)))
     }
   }
 
-  private fn far_find(self, f: Far[V], key: K) -> Got[V] {
+  // What memory has of `key`, or computes now, is from before a change.
+  private fn cut(self, key: K) {
+    let answer: Channel[Bool] = channel()
+    self.inbox.send(Forget(key, answer))
+  }
+
+  private fn far_find(self, f: Far[V], key: K) -> Read[V] {
     let text = f.store.get(self.name(key)) catch e {
       self.trouble(e)
-      return Got()
+      return Read()
     }
     match text {
       some(t) -> self.far_read(f, t)
-      none -> Got()
+      none -> Read()
     }
   }
 
-  private fn far_read(self, f: Far[V], text: String) -> Got[V] {
+  private fn far_read(self, f: Far[V], text: String) -> Read[V] {
     let label = label_of(text)
     for tag in label.tags.keys() {
       let now = f.store.get(self.tag_name(tag)) catch e {
         self.trouble(e)
-        return Got()
+        return Read()
       }
       if (now ?? "") != (label.tags[tag] ?? "") {
-        return Got() // the tag was forgotten since
+        return Read() // the tag was forgotten since
       }
     }
-    Got(f.read(text.slice(label.len, text.len())), label.old_from > 0 and label.old_from <= unix_ms())
+    let old = label.old_from > 0 and label.old_from <= unix_ms()
+    Read(f.read(text.slice(label.len, text.len())), old, label.tags.keys())
   }
 
   private fn far_many(self, f: Far[V], keys: List[K]) -> Map[K, V] {
@@ -2218,10 +2341,19 @@ type Cache[K: Key, V] {
       self.trouble(e)
     }
 
-    // What this program had in memory, or computes now, is from before.
-    let answer: Channel[Bool] = channel()
-    self.inbox.send(Forget(key, answer))
-    self.keep_near(key, value)
+    self.cut(key)
+    self.keep_near(key, value, keep.tags)
+  }
+
+  private fn far_touch(self, f: Far[V], key: K, ms: Int) -> Bool! {
+    let there = f.store.get(self.name(key))
+    match there {
+      some(text) -> {
+        f.store.put(self.name(key), text, capped(ms))
+        true
+      }
+      none -> false
+    }
   }
 
   fn far_add(self, f: Far[V], key: K, by: Int) -> Int {
@@ -2230,8 +2362,7 @@ type Cache[K: Key, V] {
         self.trouble(e)
         by
       }
-      let answer: Channel[Bool] = channel()
-      self.inbox.send(Forget(key, answer))
+      self.cut(key)
       n
     })
   }
@@ -2253,16 +2384,22 @@ type Cache[K: Key, V] {
   }
 }
 
+// The number of the asker's flight; 0 when it has none.
+private fn flight_of[V](turn: Turn[V]) -> Int {
+  match turn {
+    Yours(id) -> id
+    _ -> 0
+  }
+}
+
 // Computes an old value again, unless another process does.
 private fn refresh[K: Key, V](c: Cache[K, V], key: K, keep: Keep, make: fn() -> V!) {
-  match c.turn(key, true) {
-    Yours(flight) -> {
-      let _ = c.compute(key, flight, keep, make) catch e {
-        c.trouble(e)
-        return
-      }
+  let flight = flight_of(c.turn(key, true))
+  if flight > 0 {
+    let _ = c.compute(key, flight, keep, make) catch e {
+      c.trouble(e)
+      return
     }
-    _ -> {}
   }
 }
 
@@ -2604,8 +2741,13 @@ private fn label_of(text: String) -> Label {
   if size < 1 or size > text.len() - start {
     return Label()
   }
-  let label: Label = json.decode(text.slice(start, start + size)) ?? Label()
-  Label(label.old_from, label.tags, start + size)
+  // As bytes: the size may be a lie, and end inside a character.
+  let part = text.to_bytes().slice(start, start + size).to_string() ?? ""
+  let read: Label? = json.decode(part)
+  match read {
+    some(l) -> Label(l.old_from, l.tags, start + size)
+    none -> Label()
+  }
 }
 
 private fn unix_ms() -> Int {

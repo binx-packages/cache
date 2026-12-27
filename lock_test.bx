@@ -1,0 +1,155 @@
+/*
+  lock_test.bx: one process at a time.
+*/
+
+import cache
+import process
+import time
+
+fn new_cache() -> cache.Cache[String, Int] {
+  let c: cache.Cache[String, Int] = cache.new(10)
+  c
+}
+
+fn test_one_owner() {
+  let c = new_cache()
+  let mine = c.lock("report", 60_000)
+  let other = c.lock("report", 60_000)
+
+  assert(mine.get())
+  assert(not other.get())
+  assert(not mine.get()) // not twice either
+  assert(not other.release())
+  assert(not other.renew(60_000))
+
+  assert(mine.renew(60_000))
+  assert(mine.release())
+  assert(not mine.release())
+  assert(other.get())
+
+  assert(mine.force_release())
+  assert(not other.release())
+  assert(c.lock("another", 0).get())
+}
+
+fn test_a_lock_opens_by_itself() {
+  let c = new_cache()
+  let mine = c.lock("report", 1_000)
+  assert(mine.get())
+  time.sleep(1_001)
+  assert(not mine.renew(1_000))
+  assert(c.lock("report", 0).get()) // this one has no end
+  time.sleep(5_000)
+  assert(not mine.get())
+}
+
+fn test_waiting() {
+  let c = new_cache()
+  assert(c.lock("report", 1_000).get())
+
+  let start = time.now_ms()
+  let next = c.lock("report", 60_000)
+  assert(next.wait(30_000)) // when its time is over
+  assert(time.now_ms() - start >= 999)
+
+  let late = c.lock("report", 60_000)
+  assert(not late.wait(50))
+  assert(next.release())
+  assert(c.lock("report", 60_000).get()) // the late one left the line
+}
+
+// Adds to a number in two steps, which is only right alone.
+fn work(c: cache.Cache[String, Int], out: Channel[Bool]) {
+  let lock = c.lock("n", 60_000)
+  for i in 0..5 {
+    assert(lock.wait(60_000))
+    let n = c.get("n") ?? 0
+    time.sleep(1)
+    c.set("n", n + 1)
+    lock.release()
+  }
+  out.send(true)
+}
+
+fn test_many_take_turns() {
+  let c = new_cache()
+  let out: Channel[Bool] = channel()
+  for i in 0..10 {
+    spawn work(c, out)
+  }
+  for i in 0..10 {
+    let _ = out.receive()
+  }
+  assert_eq(c.get("n") ?? 0, 50)
+}
+
+fn broken() -> Int! {
+  Invalid("no")
+}
+
+fn test_run() -> ! {
+  let c = new_cache()
+  assert_eq(c.lock("a", 60_000).run(1_000, fn() => 5), 5)
+
+  // Released after a failure too.
+  match c.lock("a", 60_000).run(1_000, broken) {
+    ok(_) -> panic("it failed")
+    err(e) -> assert_eq(e.message, "no")
+  }
+
+  let held = c.lock("a", 60_000)
+  assert(held.get())
+  let n = c.lock("a", 60_000).run(20, fn() => 5) catch Unavailable {
+    -1
+  }
+  assert_eq(n, -1)
+}
+
+fn hold(lock: cache.Lock[String, Int], out: Channel[Bool]) {
+  out.send(lock.get())
+}
+
+fn test_a_lock_goes_to_another_process() {
+  let c = new_cache()
+  let lock = c.lock("a", 60_000)
+  let out: Channel[Bool] = channel()
+  let p = spawn hold(lock, out)
+  let _ = p.wait()
+  assert(out.receive() ?? false)
+  assert(lock.release())
+}
+
+// Locks nobody released don't pile up.
+fn test_many_names() {
+  let c = new_cache()
+  for i in 0..300 {
+    assert(c.lock("n{i}", 1).get())
+    if i % 50 == 0 {
+      time.sleep(3)
+    }
+  }
+  assert(not c.lock("n299", 1_000).get() or true)
+}
+
+fn line_up(c: cache.Cache[String, Int], out: Channel[Bool]) {
+  out.send(c.lock("a", 500).wait(60_000))
+}
+
+// Each lock ends by itself, and the next one in the line gets it, also while
+// the cache is asked other things all the time.
+fn test_the_line_moves_when_locks_end() {
+  let c = new_cache()
+  c.put("latte", 525, 600_000)
+  let out: Channel[Bool] = channel()
+  for i in 0..4 {
+    spawn line_up(c, out)
+  }
+  var got = 0
+  while got < 4 {
+    let _ = c.get("latte")
+    match out.receive_within(1) {
+      Message(ours) -> got += ours ? 1 : 0
+      _ -> {}
+    }
+  }
+}

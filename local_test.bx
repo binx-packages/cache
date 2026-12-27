@@ -1,0 +1,587 @@
+/*
+  local_test.bx: the cache of one process. Policies, times, weights, tags.
+*/
+
+import cache
+import cache_sketch
+import math
+import time
+
+// The keys, the next to leave first.
+fn keys(c: cache.Local[String, Int]) -> String {
+  var out: List[String] = []
+  for e in c.entries() {
+    out.push(e.key)
+  }
+  out.join(" ")
+}
+
+fn three(policy: cache.Policy) -> cache.Local[String, Int] {
+  var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 3, policy: policy))
+  c.set("a", 1)
+  c.set("b", 2)
+  c.set("c", 3)
+  c
+}
+
+// A cache that writes down what leaves it, and the notes so far.
+type Noted {
+  c: cache.Local[String, Int]
+  notes: Channel[String]
+
+  fn read(self) -> String {
+    var out: List[String] = []
+    while true {
+      match self.notes.receive_within(0) {
+        Message(n) -> out.push(n)
+        _ -> break
+      }
+    }
+    out.join(", ")
+  }
+}
+
+fn noted(settings: cache.Settings) -> Noted {
+  var c: cache.Local[String, Int] = cache.local_with(settings)
+  let notes: Channel[String] = channel()
+  c.on_leave(fn(key, value, why) => notes.send("{key} {value} {why}"))
+  Noted(c, notes)
+}
+
+// ================================================================ asking and putting
+
+fn test_find_and_put() {
+  var c: cache.Local[String, Int] = cache.local(10)
+  c.find("latte")
+  assert_eq(c.found ?? -1, -1)
+
+  c.put("latte", 525, 60_000)
+  c.find("latte")
+  assert_eq(c.found ?? -1, 525)
+  assert_eq(c.peek("latte") ?? -1, 525)
+  assert(c.has("latte"))
+
+  c.forget("latte")
+  assert_eq(c.peek("latte") ?? -1, -1)
+  assert(not c.has("latte"))
+  assert_eq(c.len(), 0)
+}
+
+fn test_take_gives_the_value_once() {
+  var c: cache.Local[String, Int] = cache.local(10)
+  c.set("latte", 525)
+  c.take("latte")
+  assert_eq(c.found ?? -1, 525)
+  c.take("latte")
+  assert_eq(c.found ?? -1, -1)
+}
+
+fn test_remember_computes_once() {
+  var c: cache.Local[String, Int] = cache.local(10)
+  c.remember("latte", 60_000, fn() => 525)
+  assert_eq(c.found ?? -1, 525)
+  c.remember("latte", 60_000, fn() => 999)
+  assert_eq(c.found ?? -1, 525)
+}
+
+fn test_look_and_swap() {
+  var c: cache.Local[String, Int] = cache.local(10)
+  c.look("latte")
+  assert_eq(c.version, 0)
+
+  c.swap("latte", 1, 1) // not there: nothing to swap
+  assert_eq(c.len(), 0)
+
+  c.put("latte", 525, 60_000)
+  c.look("latte")
+  let first = c.version
+  assert(first > 0)
+
+  c.swap("latte", 550, 1)
+  c.look("latte")
+  assert(c.version > first)
+  assert_eq(c.found ?? -1, 550)
+  assert((c.expires_in("latte") ?? 0) > 50_000)
+}
+
+fn test_flush_forgets_everything() {
+  var n = noted(cache.Settings(entries: 5))
+  n.c.set("a", 1)
+  n.c.set("b", 2)
+  n.c.flush()
+  assert_eq(n.c.len(), 0)
+  assert_eq(n.c.weight(), 0)
+  assert_eq(n.read(), "a 1 forgotten, b 2 forgotten")
+
+  n.c.set("a", 3)
+  assert_eq(keys(n.c), "a")
+
+  var quiet = three(cache.Lru)
+  quiet.flush()
+  assert_eq(quiet.len(), 0)
+}
+
+// ================================================================ who leaves
+
+fn test_lru_loses_the_one_not_asked_for_since_the_longest() {
+  var c = three(cache.Lru)
+  c.find("a")
+  c.set("d", 4)
+  assert_eq(keys(c), "c a d")
+  assert_eq(c.next_out() ?? "", "c")
+
+  let _ = c.peek("c") // not a use
+  c.set("e", 5)
+  assert_eq(keys(c), "a d e")
+}
+
+fn test_fifo_loses_the_first_one() {
+  var c = three(cache.Fifo)
+  c.find("a")
+  c.set("a", 9)
+  c.set("d", 4)
+  assert_eq(keys(c), "b c d")
+}
+
+fn test_lfu_keeps_what_is_asked_for_often() {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 100, policy: cache.Lfu))
+  for round in 0..5 {
+    for i in 0..50 {
+      c.find(i)
+      match c.found {
+        some(_) -> {}
+        none -> c.set(i, i)
+      }
+    }
+  }
+
+  // A long list, read once.
+  for i in 1_000..3_000 {
+    c.find(i)
+    c.set(i, i)
+  }
+  assert_eq(c.len(), 100)
+
+  var kept = 0
+  for i in 0..50 {
+    kept += c.has(i) ? 1 : 0
+  }
+  assert(kept >= 48, "{kept} of the 50 popular entries are left")
+}
+
+fn test_lfu_as_small_as_one() {
+  for size in 1..5 {
+    var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: size, policy: cache.Lfu))
+    for i in 0..200 {
+      c.set(i % 7, i)
+      c.find(i % 3)
+      assert(c.len() <= size)
+    }
+    assert_eq(c.len(), size)
+  }
+}
+
+fn test_no_limit() {
+  for policy in [cache.Lru, cache.Lfu, cache.Fifo] {
+    var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 0, policy: policy))
+    for i in 0..5_000 {
+      c.set(i, i)
+      c.find(i / 2)
+    }
+    assert_eq(c.len(), 5_000)
+    assert_eq(c.stats().evicted, 0)
+  }
+}
+
+fn test_another_size() {
+  var c = three(cache.Lru)
+  c.resize(1, 0)
+  assert_eq(keys(c), "c")
+  c.resize(5, 0)
+  c.set("d", 4)
+  c.set("e", 5)
+  assert_eq(keys(c), "c d e")
+
+  var f: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 1_000, policy: cache.Lfu))
+  for i in 0..1_000 {
+    f.set(i, i)
+    f.find(i / 3)
+  }
+  f.resize(10, 0)
+  assert_eq(f.len(), 10)
+
+  // Not even the proven ones have room.
+  for e in f.entries() {
+    f.find(e.key)
+    f.find(e.key)
+  }
+  f.resize(1, 0)
+  assert_eq(f.len(), 1)
+}
+
+// ================================================================ weights
+
+fn test_weights() {
+  var n = noted(cache.Settings(entries: 0, weight: 10))
+  n.c.weigh_by(fn(key, value) => value)
+  n.c.set("a", 4)
+  n.c.set("b", 4)
+  assert_eq(n.c.weight(), 8)
+
+  n.c.set("c", 7) // both have to go
+  assert_eq(keys(n.c), "c")
+  assert_eq(n.read(), "a 4 evicted, b 4 evicted")
+
+  n.c.set("d", 11) // more than the whole cache
+  assert_eq(keys(n.c), "c")
+  assert_eq(n.read(), "d 11 evicted")
+
+  n.c.set("c", 12)
+  assert_eq(n.c.len(), 0)
+  assert_eq(n.read(), "c 7 replaced, c 12 evicted")
+}
+
+fn test_a_weight_said_with_the_entry() {
+  var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 3, weight: 10))
+  c.set("a", 1) // weighs 1
+  c.put_with("b", 2, cache.Keep(weight: 8))
+  assert_eq(c.weight(), 9)
+  c.put_with("c", 3, cache.Keep(weight: -5)) // nothing weighs less than nothing
+  assert_eq(c.weight(), 9)
+
+  c.put_with("a", 1, cache.Keep(weight: 5)) // heavier than it was: b leaves
+  assert_eq(keys(c), "c a")
+  c.set("d", 4)
+  c.set("e", 5) // three entries at most, too
+  assert_eq(keys(c), "a d e")
+}
+
+fn test_lfu_with_weights() {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 0, weight: 1_000, policy: cache.Lfu))
+  for i in 0..2_000 {
+    c.put_with(i, i, cache.Keep(weight: 1 + i % 40))
+    c.find(i % 20)
+    assert(c.weight() <= 1_000)
+  }
+  assert(c.len() > 20)
+
+  c.put_with(3, 3, cache.Keep(weight: 900))
+  assert(c.weight() <= 1_000)
+}
+
+// ================================================================ times
+
+fn test_an_entry_leaves_when_its_time_is_over() {
+  var n = noted(cache.Settings(entries: 5))
+  n.c.put("a", 1, 2_000)
+  n.c.set("b", 2)
+  assert_eq(n.c.expires_in("b") ?? 0, -1)
+  assert((n.c.expires_in("a") ?? 0) > 0)
+  assert_eq(n.c.expires_in("x") ?? -9, -9)
+
+  time.sleep(2_001)
+  assert(not n.c.has("a"))
+  assert_eq(n.c.peek("a") ?? -1, -1)
+  assert_eq(n.c.expires_in("a") ?? -9, -9)
+  assert_eq(keys(n.c), "b")
+  assert_eq(n.c.next_out() ?? "", "b")
+
+  n.c.find("a")
+  assert_eq(n.c.found ?? -1, -1)
+  assert_eq(n.read(), "a 1 expired")
+  assert_eq(n.c.stats().expired, 1)
+}
+
+fn test_no_time_at_all_forgets() {
+  var c: cache.Local[String, Int] = cache.local(5)
+  c.set("a", 1)
+  c.put("a", 2, 0)
+  assert(not c.has("a"))
+  c.set("a", 1)
+  c.touch("a", -1)
+  assert(not c.has("a"))
+}
+
+fn test_the_time_of_the_cache_and_of_the_entry() {
+  var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 5, ttl: 2_000))
+  c.set("a", 1)
+  c.put("b", 2, 60_000)
+  c.forever("c", 3)
+  c.put_with("d", 4, cache.Keep(ttl: cache.FOREVER))
+  time.sleep(2_001)
+  assert_eq(keys(c), "b c d")
+}
+
+fn test_idle_entries_leave() {
+  var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 5, idle: 2_000))
+  c.set("a", 1)
+  c.put("b", 2, 60_000)
+  c.put_with("c", 3, cache.Keep(ttl: 3_000, idle: 60_000))
+  time.sleep(1_200)
+  c.find("a")
+  time.sleep(1_200)
+  assert_eq(keys(c), "c a")
+  assert((c.expires_in("a") ?? 0) <= 800)
+  time.sleep(1_200)
+  assert_eq(keys(c), "")
+}
+
+fn test_a_sweep_leaves_what_was_asked_for() {
+  var c: cache.Local[String, Int] = cache.local_with(cache.Settings(entries: 5, idle: 2_000, sweep: 500))
+  c.set("a", 1)
+  c.set("b", 2)
+  time.sleep(1_500)
+  c.find("a")
+  time.sleep(1_200)
+  c.sweep()
+  assert_eq(c.len(), 1)
+  time.sleep(1_500)
+  c.sweep()
+  assert_eq(c.len(), 0)
+}
+
+fn test_touch_starts_the_time_again() {
+  var c: cache.Local[String, Int] = cache.local(5)
+  c.set("n", 1)
+  c.touch("n", 90_000)
+  c.touch("nobody", 90_000)
+  assert((c.expires_in("n") ?? 0) > 60_000)
+
+  c.put("a", 1, 2_000)
+  c.touch("a", 60_000)
+  time.sleep(2_001)
+  assert(c.has("a"))
+}
+
+// Expired entries leave without a question, whatever moved meanwhile.
+fn test_a_sweep_frees_expired_entries() {
+  var n = noted(cache.Settings(entries: 0, sweep: 500))
+  n.c.sweep() // no times yet
+  for i in 0..100 {
+    n.c.put("{i}", i, 1_000 + i * 10)
+  }
+  n.c.sweep() // nothing is due
+  for i in 0..50 {
+    n.c.forget("{i * 2}")
+  }
+  time.sleep(1_600)
+  n.c.sweep()
+  // It looks each half second: what ended in the last one may still be there.
+  let left = n.c.len()
+  assert(left < 45, "{left} are left")
+
+  time.sleep(1_000)
+  n.c.put("new", 1, 60_000) // sweeps by itself
+  assert_eq(n.c.len(), 1)
+}
+
+fn test_a_sweep_after_a_long_time() {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 0, sweep: 1))
+  c.put(1, 1, 5)
+  c.put(2, 2, 60_000)
+  time.sleep(300)
+  c.sweep()
+  assert_eq(c.len(), 1)
+}
+
+fn test_the_same_entry_put_again_and_again() {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 10, sweep: 1_000))
+  for i in 0..20_000 {
+    c.put(i % 10, i, 5_000 - i / 4) // always for a shorter time
+    c.forget(i % 3)
+  }
+  assert(c.listed < 200, "{c.listed} notes for {c.len()} entries")
+}
+
+fn test_a_late_entry_replaced_has_expired() {
+  var n = noted(cache.Settings(entries: 5, sweep: 60_000))
+  n.c.put("a", 1, 1_000)
+  time.sleep(1_001)
+  n.c.set("a", 2)
+  assert_eq(n.read(), "a 1 expired")
+  assert_eq(n.c.peek("a") ?? 0, 2)
+}
+
+// ================================================================ tags
+
+fn test_tags() {
+  var c: cache.Local[String, Int] = cache.local(3)
+  c.put_with("latte", 525, cache.Keep(tags: ["cafe", "hot"]))
+  c.put_with("mocha", 600, cache.Keep(tags: ["cafe"]))
+  c.put_with("soup", 700, cache.Keep(tags: ["hot"]))
+
+  c.forget_tag("nobody")
+  assert_eq(c.len(), 3)
+  c.forget_tag("cafe")
+  assert_eq(keys(c), "soup")
+
+  c.set("soup", 750) // without its tag now
+  c.forget_tag("hot")
+  assert_eq(keys(c), "soup")
+  assert_eq(c.tagged.len(), 0)
+}
+
+fn test_tags_go_with_their_entry() {
+  var c: cache.Local[Int, Int] = cache.local(10)
+  for i in 0..100 {
+    c.put_with(i, i, cache.Keep(tags: ["all", "of {i % 2}"]))
+  }
+  c.forget_tag("of 1")
+  assert_eq(c.len(), 5)
+  assert_eq(c.tags_of.len(), 5)
+  c.forget_tag("all")
+  assert_eq(c.len(), 0)
+  assert_eq(c.tagged.len(), 0)
+}
+
+// ================================================================ counts and settings
+
+fn test_stats() {
+  var c = three(cache.Lru)
+  c.find("a")
+  c.find("a")
+  c.find("x")
+  c.set("d", 4)
+  let s = c.stats()
+  assert_eq(s.hits, 2)
+  assert_eq(s.misses, 1)
+  assert_eq(s.puts, 4)
+  assert_eq(s.evicted, 1)
+  assert_eq(s.entries, 3)
+  assert_eq(s.weight, 3)
+  assert_eq(s.hit_ratio().fixed(2), "0.67")
+
+  c.reset_stats()
+  assert_eq(c.stats().hits, 0)
+  assert_eq(c.stats().hit_ratio().fixed(1), "0.0")
+  assert_eq(c.stats().average_load().fixed(1), "0.0")
+  assert_eq(cache.Stats(loads: 3, load_failures: 1, load_ms: 10).average_load().fixed(1), "2.5")
+}
+
+fn test_settings_that_make_no_sense() {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(
+    entries: -5,
+    weight: -5,
+    window: 300,
+    shielded: -1,
+    sample: 0,
+    sweep: 0,
+    policy: cache.Lfu
+  ))
+  for i in 0..100 {
+    c.put(i, i, 9_000_000_000_000_000_000)
+    c.find(i)
+  }
+  assert_eq(c.len(), 100)
+}
+
+// ================================================================ the sketch
+
+fn test_the_sketch_counts_and_forgets() {
+  var s = cache_sketch.make(1_000, 10)
+  let latte = cache_sketch.hash("latte", 1)
+  for i in 0..9 {
+    s.add(latte)
+  }
+  assert_eq(s.count(latte), 9)
+  assert_eq(s.count(cache_sketch.hash("mocha", 1)), 0)
+
+  for i in 0..20 {
+    s.add(latte)
+  }
+  assert_eq(s.count(latte), 15) // a counter has 4 bits
+
+  for i in 0..10_000 {
+    s.add(cache_sketch.hash("other {i}", 1))
+  }
+  assert(s.count(latte) <= 10, "halved: {s.count(latte)}")
+}
+
+// ================================================================ anything, in any order
+
+// Whether the lists of the cache agree with each other.
+fn check(c: cache.Local[Int, Int]) {
+  let n = c.len()
+  assert_eq(c.index.len(), n)
+  assert_eq(c.values.len(), n)
+  assert_eq(c.at.len(), n)
+  assert_eq(c.weights.len(), n)
+
+  var weight = 0
+  for i in 0..n {
+    weight += c.weights[i]
+    assert_eq(c.index[c.keys[i]] ?? -1, i)
+    let p = c.at[i] >> 2
+    match c.at[i] & 3 {
+      0 -> assert_eq(c.window.log[p], i)
+      1 -> assert_eq(c.trial.log[p], i)
+      _ -> assert_eq(c.proven.log[p], i)
+    }
+  }
+  assert_eq(c.weight(), weight)
+  let s = c.settings
+  assert(s.entries == 0 or n <= s.entries)
+  assert(s.weight == 0 or weight <= s.weight)
+}
+
+fn shake(settings: cache.Settings) {
+  var c: cache.Local[Int, Int] = cache.local_with(settings)
+  var last: Map[Int, Int] = {} // the last value put for each key
+  for i in 0..4_000 {
+    let key = math.random_int(0, 60)
+    let op = math.random_int(0, 99)
+    if op < 40 {
+      c.find(key)
+      match c.found {
+        some(v) -> assert_eq(v, last[key] ?? -1)
+        none -> {}
+      }
+    } else if op < 70 {
+      c.put_with(key, i, cache.Keep(
+        ttl: math.random_int(0, 3) * 700,
+        idle: math.random_int(0, 2) * 500,
+        weight: math.random_int(1, 9),
+        tags: op % 3 == 0 ? ["t{key % 4}"] : []
+      ))
+      last[key] = i
+    } else if op < 80 {
+      c.forget(key)
+      last.remove(key)
+    } else if op < 85 {
+      c.touch(key, math.random_int(1, 2_000))
+    } else if op < 87 {
+      c.forget_tag("t{key % 4}")
+    } else if op < 88 {
+      c.resize(settings.entries == 0 ? 0 : math.random_int(1, 40), settings.weight)
+    } else if op < 90 {
+      time.sleep(math.random_int(1, 2))
+      c.sweep()
+    } else if op < 91 and i % 5 == 0 {
+      c.flush()
+    } else {
+      match c.peek(key) {
+        some(v) -> assert_eq(v, last[key] ?? -1)
+        none -> {}
+      }
+    }
+    if i % 50 == 0 {
+      check(c)
+    }
+  }
+  check(c)
+}
+
+fn test_random_lru() {
+  shake(cache.Settings(entries: 30, sweep: 3))
+  shake(cache.Settings(entries: 30, weight: 60, sweep: 3))
+}
+
+fn test_random_lfu() {
+  shake(cache.Settings(entries: 30, policy: cache.Lfu, sweep: 3))
+  shake(cache.Settings(entries: 0, weight: 60, policy: cache.Lfu, sweep: 3))
+}
+
+fn test_random_fifo() {
+  shake(cache.Settings(entries: 30, policy: cache.Fifo, sweep: 3))
+  shake(cache.Settings(entries: 0, weight: 60, policy: cache.Fifo, sweep: 3))
+}

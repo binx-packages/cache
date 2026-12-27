@@ -1,0 +1,87 @@
+/*
+  golden_test.bx: a Local gives the same answers as Go's golang-lru, entry by
+  entry, on a million random questions (testdata/lru.go wrote lru.txt).
+*/
+
+import cache
+import fs
+
+type Rng {
+  x: Int
+  n: Int = 0
+
+  // The next number, from 0 up to `most`, is in `n`.
+  var fn next(self, most: Int) {
+    self.x = self.x *% 6364136223846793005 +% 1442695040888963407
+    self.n = ((self.x >> 33) & 0x7FFFFFFF) % most
+  }
+}
+
+fn add(h: Int, n: Int) -> Int {
+  (h ^ n) *% 1099511628211
+}
+
+// Asks what lru.go asks for `seed`, and gives the line it wrote.
+fn line(seed: Int) -> String {
+  var r = Rng(seed)
+  r.next(300)
+  let size = 1 + r.n
+  r.next(size * 3 + 3)
+  let keys = size / 2 + 1 + r.n
+
+  let left: Channel[Int] = channel()
+  var c: cache.Local[Int, Int] = cache.local(size)
+  c.on_leave(fn(key, value, why) {
+    if why != cache.Replaced { // golang-lru doesn't tell about these
+      left.send(key)
+      left.send(value)
+    }
+  })
+
+  var answers = 1
+  for i in 0..25_000 {
+    r.next(keys)
+    let key = r.n
+    r.next(100)
+    let op = r.n
+
+    if op < 50 {
+      c.find(key)
+      answers = add(answers, c.found ?? -1)
+    } else if op < 90 {
+      c.set(key, i)
+    } else if op < 94 {
+      answers = add(answers, c.peek(key) ?? -2)
+    } else if op < 97 {
+      c.forget(key)
+    } else if op < 99 {
+      answers = add(answers, c.next_out() ?? -3)
+    } else {
+      r.next(20)
+      if r.n == 0 {
+        r.next(300)
+        c.resize(1 + r.n, 0)
+      }
+    }
+    answers = add(answers, c.len())
+  }
+
+  left.close()
+  var gone = 1
+  for n in left {
+    gone = add(gone, n)
+  }
+  var end = 1
+  for e in c.entries() {
+    end = add(end, e.key)
+  }
+  "{seed} {answers} {gone} {end}"
+}
+
+fn test_the_same_answers_as_golang_lru() -> ! {
+  let want = fs.read("testdata/lru.txt").trim().split("\n")
+  assert_eq(want.len(), 41)
+  for seed in 1..41 {
+    assert_eq(line(seed), want[seed])
+  }
+}

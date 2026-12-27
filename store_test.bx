@@ -1,0 +1,329 @@
+/*
+  store_test.bx: the same cache, with its entries somewhere else.
+*/
+
+import base64
+import cache
+import fs
+import sqlite
+import time
+
+// ================================================================ a store in a table
+
+// The store of the README: a table, so that entries outlive the program.
+type Table implements cache.Store {
+  db: sqlite.Conn
+
+  fn get(self, key: String) -> String?! {
+    let now = time.now().ns / 1_000_000
+    let text: String? = self.db.one("select text from cache where key = {key} and (ends = 0 or ends > {now})")
+    text
+  }
+
+  fn put(self, key: String, text: String, ms: Int) -> ! {
+    let ends = ms == 0 ? 0 : time.now().ns / 1_000_000 + ms
+    let _ = self.db.exec("insert or replace into cache (key, text, ends) values ({key}, {text}, {ends})")
+  }
+
+  fn forget(self, key: String) -> Bool! {
+    self.db.exec("delete from cache where key = {key}") > 0
+  }
+
+  fn flush(self) -> ! {
+    let _ = self.db.exec("delete from cache")
+  }
+}
+
+fn table() -> Table! {
+  let db = sqlite.pool("{fs.temp_dir()?}/cache.db", 4)
+  db.run("create table cache (key text primary key, text text not null, ends integer not null)")
+  Table(db)
+}
+
+// ================================================================ a store that breaks
+
+type Broken implements cache.Store {
+  fn get(self, _key: String) -> String?! {
+    return Unavailable("no get")
+  }
+
+  fn put(self, _key: String, _text: String, _ms: Int) -> ! {
+    return Unavailable("no put")
+  }
+
+  fn forget(self, _key: String) -> Bool! {
+    return Unavailable("no forget")
+  }
+
+  fn flush(self) -> ! {
+    return Unavailable("no flush")
+  }
+}
+
+// ================================================================ tests
+
+fn test_the_same_functions() -> ! {
+  let prices: cache.Cache[String, Int] = cache.on(table())
+  assert_eq(prices.remember("latte", 60_000, fn() => 525), 525)
+  assert_eq(prices.remember("latte", 60_000, fn() => 999), 525)
+  assert_eq(prices.get("latte") ?? -1, 525)
+  assert_eq(prices.peek("latte") ?? -1, 525)
+  assert(prices.has("latte"))
+
+  prices.put_many({"mocha": 600, "tea": 400}, 60_000)
+  assert_eq(prices.many(["mocha", "water", "tea"]), {"mocha": 600, "tea": 400})
+  assert_eq(prices.pull("tea") ?? -1, 400)
+  assert_eq(prices.pull("tea") ?? -1, -1)
+
+  assert(prices.forget("mocha"))
+  assert(not prices.forget("mocha"))
+  assert(prices.add("mocha", 650, 60_000))
+  assert(not prices.add("mocha", 700, 60_000))
+
+  assert_eq(prices.update("mocha", fn(was) => (was ?? 0) + 5) ?? 0, 655)
+  assert_eq(prices.update("mocha", fn(was) -> Int? { none }) ?? -1, -1)
+  assert(not prices.has("mocha"))
+
+  assert_eq(cache.increment(prices, "visits", 2), 2)
+  assert_eq(cache.increment(prices, "visits", 3), 5)
+
+  let s = prices.stats()
+  assert(s.hits > 0 and s.misses > 0)
+  assert_eq(s.entries, 0) // nothing in this program's memory
+
+  prices.flush()
+  assert(not prices.has("latte"))
+}
+
+type Order {
+  id: Int
+  city: String
+  lines: List[String] = []
+}
+
+fn test_two_programs_share_a_store() -> ! {
+  let place = table()
+  let here: cache.Cache[Int, Order] = cache.on_with(place, cache.Settings(prefix: "orders."))
+  let there: cache.Cache[Int, Order] = cache.on_with(place, cache.Settings(prefix: "orders."))
+  let other: cache.Cache[Int, Order] = cache.on_with(place, cache.Settings(prefix: "old."))
+
+  let order = Order(7, "Montréal", ["latte"])
+  here.put(7, order, 60_000)
+  assert_eq(there.get(7) ?? Order(0, ""), order)
+  assert(not other.has(7))
+}
+
+fn test_times_in_a_store() -> ! {
+  let c: cache.Cache[String, Int] = cache.on(table())
+  c.put("a", 1, 2_000)
+  c.put("b", 2, 2_000)
+  c.forever("c", 3)
+  assert(c.touch("b", 60_000))
+  assert(not c.touch("x", 60_000))
+  time.sleep(2_100)
+  assert_eq(c.many(["a", "b", "c"]), {"b": 2, "c": 3})
+}
+
+fn test_tags_in_a_store() -> ! {
+  let place = table()
+  let here: cache.Cache[String, Int] = cache.on(place)
+  let there: cache.Cache[String, Int] = cache.on_with(place, cache.Settings(near: 60_000))
+
+  here.tags(["cafe"]).put("latte", 525, 60_000)
+  here.tags(["cafe", "hot"]).put("mocha", 600, 60_000)
+  here.put("bagel", 350, 60_000)
+  assert_eq(there.many(["latte", "mocha", "bagel"]).len(), 3)
+
+  there.forget_tag("hot")
+  assert_eq(here.many(["latte", "mocha", "bagel"]), {"latte": 525, "bagel": 350})
+
+  assert_eq(there.get("latte") ?? 0, 525) // now in its memory
+  there.tags(["cafe"]).flush()
+  assert_eq(there.get("latte") ?? 0, 0)
+  assert_eq(here.get("latte") ?? 0, 0)
+
+  here.tags(["cafe"]).put("latte", 550, 60_000)
+  assert_eq(there.get("latte") ?? 0, 550)
+}
+
+fn test_flexible_in_a_store() -> ! {
+  let c: cache.Cache[String, Int] = cache.on(table())
+  let calls: Channel[Int] = channel()
+  let now = fn(n: Int) => c.flexible("n", 1_000, 60_000, fn() -> Int {
+    calls.send(n)
+    n
+  })
+  assert_eq(now(1)?, 1)
+  assert_eq(now(2)?, 1)
+  time.sleep(1_100)
+  assert_eq(now(3)?, 1)
+  time.sleep(500)
+  assert_eq(now(4)?, 3)
+  assert_eq(calls.receive() ?? 0, 1)
+  assert_eq(calls.receive() ?? 0, 3)
+}
+
+// A copy stays in memory for a while: fewer questions to the store, and what
+// another program changes is seen a bit later.
+fn test_near() -> ! {
+  let place = table()
+  let c: cache.Cache[String, Int] = cache.on_with(place, cache.Settings(near: 1_000))
+  c.put("latte", 525, 60_000)
+  place.put("latte", "600", 0)
+  assert_eq(c.get("latte") ?? 0, 525)
+  assert_eq(c.len(), 1)
+  time.sleep(1_100)
+  assert_eq(c.get("latte") ?? 0, 600)
+
+  c.put("latte", 650, 60_000) // our own changes are seen at once
+  assert_eq(c.get("latte") ?? 0, 650)
+  c.forget("latte")
+  assert_eq(c.get("latte") ?? 0, 0)
+}
+
+fn slow(c: cache.Cache[String, Int], calls: Channel[Int], out: Channel[Int]) {
+  out.send(c.remember("latte", 60_000, fn() -> Int {
+    calls.send(1)
+    time.sleep(200)
+    525
+  }) ?? 0)
+}
+
+fn test_once_with_a_store() -> ! {
+  let place = table()
+  let c: cache.Cache[String, Int] = cache.on(place)
+  let calls: Channel[Int] = channel()
+  let out: Channel[Int] = channel()
+  for i in 0..20 {
+    spawn slow(c, calls, out)
+  }
+  for i in 0..20 {
+    assert_eq(out.receive() ?? 0, 525)
+  }
+  let _ = calls.receive()
+  match calls.receive_within(0) {
+    TimedOut -> {}
+    _ -> panic("computed twice")
+  }
+
+  // Forgotten while it was computed: given, not kept.
+  c.forget("latte")
+  spawn slow(c, calls, out)
+  let _ = calls.receive()
+  c.forget("latte")
+  assert_eq(out.receive() ?? 0, 525)
+  assert(not c.has("latte"))
+}
+
+// Another process put the value between our look and our turn.
+fn test_a_value_that_came_meanwhile() -> ! {
+  let place = table()
+  let c: cache.Cache[String, Int] = cache.on(place)
+  match c.turn("latte", false) {
+    Yours(flight) -> {
+      place.put("latte", "525", 0)
+      let calls: Channel[Int] = channel()
+      let out: Channel[Int] = channel()
+      spawn slow(c, calls, out)
+      time.sleep(100)
+      assert_eq(c.compute("latte", flight, cache.Keep(), fn() => 999), 525)
+      assert_eq(out.receive() ?? 0, 525)
+      assert_eq(c.stats().loads, 0)
+    }
+    _ -> panic("nobody else asks")
+  }
+}
+
+fn test_a_broken_store_is_an_empty_one() -> ! {
+  let told: Channel[String] = channel()
+  let settings = cache.Settings(failed: fn(e) => told.send(e.message))
+  let c: cache.Cache[String, Int] = cache.on_with(Broken(), settings)
+
+  assert_eq(c.get("a") ?? -1, -1)
+  assert_eq(told.receive() ?? "", "no get")
+  c.set("a", 1)
+  assert_eq(told.receive() ?? "", "no put")
+  assert(not c.forget("a"))
+  assert_eq(told.receive() ?? "", "no forget")
+  c.flush()
+  assert_eq(told.receive() ?? "", "no flush")
+  c.forget_tag("t")
+  assert_eq(told.receive() ?? "", "no put")
+  assert_eq(c.many(["a"]).len(), 0)
+  assert_eq(told.receive() ?? "", "no get")
+  assert(not c.touch("a", 5))
+  assert_eq(told.receive() ?? "", "no get")
+  assert(not c.add("a", 1, 60_000))
+  assert_eq(told.receive() ?? "", "no get")
+  assert_eq(cache.increment(c, "a", 4), 4)
+  assert_eq(told.receive() ?? "", "no get")
+
+  assert_eq(c.remember("a", 60_000, fn() => 5), 5) // slower, not broken
+
+  // Nobody has to listen.
+  let quiet: cache.Cache[String, Int] = cache.on(Broken())
+  assert_eq(quiet.get("a") ?? -1, -1)
+}
+
+// The tag can't be read, the entry can: better none than an old one.
+type HalfBroken implements cache.Store {
+  place: Table
+
+  fn get(self, key: String) -> String?! {
+    if key.contains("#tag:") {
+      return Unavailable("no tags")
+    }
+    self.place.get(key)
+  }
+
+  fn put(self, key: String, text: String, ms: Int) -> ! {
+    self.place.put(key, text, ms)
+  }
+
+  fn forget(self, key: String) -> Bool! {
+    self.place.forget(key)
+  }
+
+  fn flush(self) -> ! {
+    self.place.flush()
+  }
+}
+
+fn test_a_tag_that_cannot_be_read() -> ! {
+  let place = table()
+  let c: cache.Cache[String, Int] = cache.on(place)
+  let half: cache.Cache[String, Int] = cache.on(HalfBroken(place))
+  c.tags(["cafe"]).put("latte", 525, 60_000)
+  c.put("tea", 400, 60_000)
+  assert_eq(half.get("latte") ?? -1, -1)
+  assert_eq(half.get("tea") ?? -1, 400)
+}
+
+fn test_text_that_is_not_ours() -> ! {
+  let place = table()
+  let c: cache.Cache[String, Int] = cache.on(place)
+  for text in ["", "~", "~~", "~5~", "~x~\{\}1", "~2~\{\}", "~2~[]", "~999999999999999999999~", "\"text\"", "~-3~abc", "~2~é1", "~1~é", "~4~\{\}éé"] {
+    place.put("a", text, 0)
+    assert_eq(c.get("a") ?? -1, -1)
+  }
+  place.put("a", "~2~\{\}77", 0)
+  assert_eq(c.get("a") ?? -1, 77)
+}
+
+fn read_photo(text: String) -> Bytes? {
+  match text.starts_with("~") {
+    true -> base64.decode(text.slice(1, text.len()))
+    false -> none
+  }
+}
+
+fn test_a_text_of_your_own() -> ! {
+  let photos: cache.Cache[String, Bytes] = cache.on_using(
+    table(),
+    cache.Settings(),
+    fn(photo: Bytes) => "~{base64.encode(photo)}", // the ~ on purpose: it's ours too
+    read_photo
+  )
+  photos.set("poutine", "\0\n1".to_bytes())
+  assert_eq((photos.get("poutine") ?? "".to_bytes()).hex(), "000a31")
+}

@@ -1,0 +1,325 @@
+/*
+  once_test.bx: values computed once, whoever asks, whatever goes wrong.
+*/
+
+import cache
+import process
+import time
+
+// What one process got: the value, or the failure's message.
+type Seen {
+  value: Int
+  failure: String = ""
+}
+
+// A slow computation that counts how often it runs.
+fn price(calls: Channel[Int], cents: Int) -> Int {
+  calls.send(cents)
+  time.sleep(200)
+  cents
+}
+
+fn ask(c: cache.Cache[String, Int], make: fn() -> Int!, out: Channel[Seen]) {
+  match c.remember("latte", 60_000, make) {
+    ok(v) -> out.send(Seen(v))
+    err(e) -> out.send(Seen(0, e.message))
+  }
+}
+
+fn sum(calls: Channel[Int]) -> Int {
+  var n = 0
+  while true {
+    match calls.receive_within(0) {
+      Message(x) -> n += x
+      _ -> break
+    }
+  }
+  n
+}
+
+fn latte() -> cache.Cache[String, Int] {
+  let c: cache.Cache[String, Int] = cache.new(100)
+  c
+}
+
+// ================================================================ together
+
+fn test_a_hundred_processes_compute_once() {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  for i in 0..100 {
+    spawn ask(c, fn() => price(calls, 525), out)
+  }
+  for i in 0..100 {
+    assert_eq(out.receive() ?? Seen(0), Seen(525))
+  }
+  assert_eq(sum(calls), 525)
+
+  let s = c.stats()
+  assert_eq(s.loads, 1)
+  assert(s.shared <= 99)
+  assert(s.average_load() >= 199.0)
+}
+
+fn fail(calls: Channel[Int]) -> Int! {
+  calls.send(1)
+  time.sleep(200)
+  Unavailable("the price list is down")
+}
+
+fn test_a_failure_goes_to_all_and_is_not_kept() -> ! {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  for i in 0..10 {
+    spawn ask(c, fn() => fail(calls), out)
+  }
+  for i in 0..10 {
+    assert_eq((out.receive() ?? Seen(0)).failure, "the price list is down")
+  }
+  assert_eq(c.stats().loads, 0)
+  assert(c.stats().load_failures >= 1)
+
+  // The kind of the failure too, and the next one computes again.
+  let kind = c.remember("latte", 60_000, fn() => fail(calls)) catch Unavailable {
+    7
+  }
+  assert_eq(kind, 7)
+  assert_eq(c.remember("latte", 60_000, fn() => 525), 525)
+}
+
+fn crash(calls: Channel[Int], tries: Channel[Bool]) -> Int {
+  calls.send(1)
+  time.sleep(200)
+  match tries.receive_within(0) {
+    Message(_) -> panic("a mistake in the price list")
+    _ -> 525
+  }
+}
+
+fn test_when_the_one_that_computes_crashes_the_next_one_does() {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let tries: Channel[Bool] = channel()
+  tries.send(true)
+  tries.send(true)
+
+  let out: Channel[Seen] = channel()
+  for i in 0..10 {
+    spawn ask(c, fn() => crash(calls, tries), out)
+  }
+  for i in 0..8 { // two crashed
+    assert_eq(out.receive() ?? Seen(0), Seen(525))
+  }
+  assert_eq(sum(calls), 3)
+}
+
+fn test_a_crash_that_nobody_waited_for() {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let tries: Channel[Bool] = channel()
+  tries.send(true)
+  let out: Channel[Seen] = channel()
+  let p = spawn ask(c, fn() => crash(calls, tries), out)
+  let _ = p.wait()
+  assert_eq(c.remember("latte", 60_000, fn() => 550) ?? 0, 550)
+}
+
+fn never(c: cache.Cache[Int, Int], key: Int) {
+  let _ = c.remember(key, 60_000, fn() -> Int {
+    process.current().stop()
+    time.sleep(1)
+    1
+  })
+}
+
+// Keys whose processes ended without a word don't pile up in the keeper.
+fn test_many_that_never_finish() {
+  let c: cache.Cache[Int, Int] = cache.new(10)
+  for i in 0..200 {
+    let p = spawn never(c, i)
+    let _ = p.wait()
+  }
+  assert_eq(c.remember(5, 60_000, fn() => 5) ?? 0, 5)
+  assert_eq(c.remember(199, 60_000, fn() => 6) ?? 0, 6)
+  assert_eq(c.len(), 2)
+}
+
+// ================================================================ changes meanwhile
+
+fn test_a_value_forgotten_while_it_was_computed_is_not_kept() {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+
+  spawn ask(c, fn() => price(calls, 525), out)
+  let _ = calls.receive()
+  c.forget("latte")
+  assert_eq(out.receive() ?? Seen(0), Seen(525))
+  assert_eq(c.len(), 0)
+
+  // A newer value wins from an older computation.
+  spawn ask(c, fn() => price(calls, 525), out)
+  let _ = calls.receive()
+  c.set("latte", 600)
+  assert_eq(out.receive() ?? Seen(0), Seen(525))
+  assert_eq(c.get("latte") ?? 0, 600)
+
+  c.forget("latte")
+  spawn ask(c, fn() => price(calls, 525), out)
+  let _ = calls.receive()
+  c.flush()
+  assert_eq(out.receive() ?? Seen(0), Seen(525))
+  assert_eq(c.len(), 0)
+}
+
+fn ask_tagged(c: cache.Cache[String, Int], calls: Channel[Int], out: Channel[Int]) {
+  out.send(c.tags(["cafe"]).remember("latte", 60_000, fn() => price(calls, 525)) ?? 0)
+}
+
+fn test_a_tag_forgotten_while_its_value_was_computed() {
+  let c = latte()
+  let calls: Channel[Int] = channel()
+  let out: Channel[Int] = channel()
+  spawn ask_tagged(c, calls, out)
+  let _ = calls.receive()
+  c.forget_tag("cafe")
+  assert_eq(out.receive() ?? 0, 525)
+  assert_eq(c.len(), 0)
+
+  spawn ask_tagged(c, calls, out)
+  assert_eq(out.receive() ?? 0, 525)
+  assert_eq(c.len(), 1)
+}
+
+// ================================================================ patience
+
+fn test_out_of_patience() {
+  let c: cache.Cache[String, Int] = cache.with(cache.Settings(patience: 1_000, wait: 700))
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  spawn ask(c, fn() -> Int {
+    calls.send(1)
+    time.sleep(8_000)
+    1
+  }, out)
+  let _ = calls.receive()
+
+  let start = time.now_ms()
+  assert_eq(c.remember("latte", 60_000, fn() => 2) ?? 0, 2)
+  let ms = time.now_ms() - start
+  assert(ms >= 1_000 and ms < 7_000, "waited {ms} ms")
+}
+
+fn test_the_wait_for_a_long_computation() {
+  let c: cache.Cache[String, Int] = cache.with(cache.Settings(wait: 100))
+  let calls: Channel[Int] = channel()
+  let out: Channel[Seen] = channel()
+  for i in 0..3 {
+    spawn ask(c, fn() -> Int {
+      calls.send(1)
+      time.sleep(1_000) // longer than `wait`: the others ask again, and wait on
+      525
+    }, out)
+  }
+  for i in 0..3 {
+    assert_eq(out.receive() ?? Seen(0), Seen(525))
+  }
+  assert_eq(sum(calls), 1)
+}
+
+// ================================================================ remember for ever, and with more
+
+fn test_remember_forever_and_with() -> ! {
+  let c = latte()
+  assert_eq(c.remember_forever("a", fn() => 1), 1)
+  assert_eq(c.expires_in("a") ?? 0, -1)
+
+  assert_eq(c.remember_with("b", cache.Keep(ttl: 60_000, tags: ["t"]), fn() => 2), 2)
+  c.forget_tag("t")
+  assert_eq(c.keys(), ["a"])
+
+  // Computed, given, and over at once.
+  assert_eq(c.remember("c", 0, fn() => 3), 3)
+  time.sleep(5)
+  assert(not c.has("c"))
+}
+
+// ================================================================ an old value while a new one is computed
+
+// Computes the next number from a list of them.
+fn next(numbers: Channel[Int]) -> Int! {
+  time.sleep(300)
+  let n = numbers.receive() ?? 0
+  if n == 0 {
+    return Unavailable("no more numbers")
+  }
+  n
+}
+
+fn test_flexible() -> ! {
+  let failures: Channel[String] = channel()
+  let settings = cache.Settings(failed: fn(e) => failures.send(e.message))
+  let c: cache.Cache[String, Int] = cache.with(settings)
+  let numbers: Channel[Int] = channel()
+  numbers.send(1)
+  numbers.send(2)
+  numbers.send(0)
+  numbers.send(3)
+
+  let now = fn() => c.flexible("n", 2_000, 60_000, fn() => next(numbers))
+  assert_eq(now()?, 1)
+  assert_eq(now()?, 1)
+
+  // Old: given at once, and computed behind, by one process.
+  time.sleep(2_100)
+  let start = time.now_ms()
+  for i in 0..5 {
+    assert_eq(now()?, 1)
+  }
+  assert(time.now_ms() - start < 300)
+  time.sleep(600)
+  assert_eq(now()?, 2)
+  assert_eq(c.stats().loads, 2)
+
+  // A failure behind leaves the old value, and is told.
+  time.sleep(2_100)
+  assert_eq(now()?, 2)
+  assert_eq(failures.receive() ?? "", "no more numbers")
+  assert_eq(now()?, 2)
+  time.sleep(600)
+  assert_eq(now()?, 3)
+
+  // Too old: computed while the asker waits.
+  numbers.send(4)
+  assert_eq(c.flexible("m", 1_000, 2_000, fn() => 4), 4)
+  time.sleep(2_100)
+  assert_eq(c.flexible("m", 0, 0, fn() => next(numbers)), 4)
+}
+
+fn test_a_refresh_that_comes_late_does_nothing() {
+  let c = latte()
+  c.put_with("a", 1, cache.Keep(ttl: 60_000, fresh: 1_000))
+  match c.turn("a", true) { // not old: nothing to compute
+    Busy -> {}
+    _ -> panic("it's fresh")
+  }
+
+  time.sleep(1_100)
+  match c.turn("a", true) {
+    Yours(_) -> {}
+    _ -> panic("it's old, and nobody computes it")
+  }
+  match c.turn("a", true) { // we do
+    Busy -> {}
+    _ -> panic("two computations")
+  }
+  assert_eq(cache.flight_of(c.turn("a", true)), 0)
+  match c.turn("a", false) { // who has nothing yet gets the old value
+    Here(v) -> assert_eq(v, 1)
+    _ -> panic("the old value is still there")
+  }
+  c.set("a", 2)
+  assert_eq(c.get("a") ?? 0, 2)
+}
