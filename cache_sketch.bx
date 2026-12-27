@@ -1,0 +1,86 @@
+/*
+  cache_sketch.bx: how often was each key asked for lately? An estimate, in 8 bytes
+  per entry of the cache, whatever the number of keys (a count-min sketch, as
+  in the TinyLFU paper, https://arxiv.org/abs/1512.00727).
+
+  Every key has four counters of 4 bits, shared with other keys. The smallest
+  of the four is the closest to the truth: the others were raised by more
+  strangers. After enough counts all are halved, so that what was popular
+  last week makes place for what is popular now.
+*/
+
+let FEW_BITS = 0x7777777777777777 // each counter of a word, halved
+
+type Sketch {
+  words: List[Int] // 16 counters in each
+  mask: Int
+  counted: Int = 0
+  most: Int // counts until all are halved
+
+  // One more question for the key with the hash `h`.
+  var fn add(self, h: Int) {
+    var raised = false
+    for row in 0..4 {
+      let x = spread(h, row)
+      let at = (x >> 8) & self.mask
+      let shift = (x & 3) * 4 + row * 16
+      let word = self.words[at]
+      if (word >> shift) & 15 < 15 {
+        self.words[at] = word +% (1 << shift)
+        raised = true
+      }
+    }
+    if raised {
+      self.counted += 1
+      if self.counted >= self.most {
+        self.halve()
+      }
+    }
+  }
+
+  // How often, about: 0 to 15.
+  fn count(self, h: Int) -> Int {
+    var least = 15
+    for row in 0..4 {
+      let x = spread(h, row)
+      let n = (self.words[(x >> 8) & self.mask] >> ((x & 3) * 4 + row * 16)) & 15
+      if n < least {
+        least = n
+      }
+    }
+    least
+  }
+
+  private var fn halve(self) {
+    for i in 0..self.words.len() {
+      self.words[i] = (self.words[i] >> 1) & FEW_BITS
+    }
+    self.counted = self.counted / 2
+  }
+}
+
+// A sketch for a cache of `entries`, halved after `sample` times as many counts.
+fn make(entries: Int, sample: Int) -> Sketch {
+  var words = 16
+  while words < entries {
+    words *= 2
+  }
+  Sketch(words: List.filled(words, 0), mask: words - 1, most: (entries < 16 ? 16 : entries) * sample)
+}
+
+// Four numbers from one hash (splitmix64's last steps).
+@inline
+fn spread(h: Int, row: Int) -> Int {
+  var x = h +% (row + 1) *% -7046029254386353131
+  x = (x ^ ((x >> 30) & 0x3FFFFFFFF)) *% -4658895280553007687
+  x ^ ((x >> 27) & 0x1FFFFFFFFF)
+}
+
+// A number for a key, which nobody outside can guess (`seed`): FNV-1a.
+fn hash(text: String, seed: Int) -> Int {
+  var h = seed
+  for i in 0..text.len() {
+    h = (h ^ text.byte(i)) *% 1099511628211
+  }
+  h
+}

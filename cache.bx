@@ -1,0 +1,2613 @@
+/*
+  cache: a program's memory cache, shared by all its processes.
+
+    import cache
+
+    let prices: cache.Cache[String, Int] = cache.new(10_000)      // at most 10,000 entries
+
+    let p = prices.remember("latte", 60_000, fn() => load_price("latte"))
+    prices.put("latte", 525, 60_000)                              // for a minute
+    prices.get("latte")                                           // Int?
+    prices.forget("latte")
+    prices.flush()
+
+  BinX processes share nothing, so one process, the keeper, holds the
+  entries, and the others ask it. `Cache` is the handle they ask through: pass
+  it around, copies all lead to the same keeper.
+
+  `Local` is the same cache for one process alone: a plain value, with no
+  message between the question and the answer.
+
+  In this file:
+    settings     how a cache behaves, how an entry is kept
+    Local        the entries: policies, times, weights, tags
+    the keeper   the process that owns a Local, computations and locks
+    Cache        what programs call
+    Tagged       entries put under a tag
+    Lock         one process at a time
+    Store        entries kept somewhere else: Redis, a file, a database
+*/
+
+import cache_sketch
+import json
+import math
+import process
+import time
+
+// ================================================================ settings
+
+// Who leaves when the cache is full.
+enum Policy {
+  Lru  // the entry not asked for since the longest
+  Lfu  // the entry asked for the least (W-TinyLFU)
+  Fifo // the entry that came first
+}
+
+// Why an entry left.
+enum Why {
+  Expired = "expired"     // its time was over
+  Evicted = "evicted"     // the cache was full
+  Replaced = "replaced"   // another value took its place
+  Forgotten = "forgotten" // the program said so
+}
+
+// For `Keep.ttl`: no end, also when the cache has one of its own.
+let FOREVER = -1
+
+/*
+  How a cache behaves. Times are in milliseconds.
+
+    cache.with(cache.Settings(entries: 50_000, ttl: 60_000, policy: cache.Lfu))
+*/
+type Settings {
+  entries: Int = 10_000 // at most so many; 0: no limit
+  weight: Int = 0       // at most so much weight; 0: no limit
+  ttl: Int = 0          // an entry's time when it says none; 0: no end
+  idle: Int = 0         // an entry leaves when nobody asked for so long; 0: never
+  policy: Policy = Lru
+  window: Int = 1       // Lfu: percent of the room for newcomers
+  shielded: Int = 80    // Lfu: percent of the rest for entries asked for twice
+  sample: Int = 10      // Lfu: counts per entry before all are halved
+  sweep: Int = 1_000    // looks for expired entries this often
+  inbox: Int = 1_000    // questions waiting for the keeper; then the askers wait
+  wait: Int = 5_000     // no answer from the keeper for so long: as if missing
+  patience: Int = 0     // waits so long for another's computation; 0: no limit
+  memory: String = ""   // the keeper's own memory limit ("512 MB"); "": as its starter
+  near: Int = 0         // with a store: entries stay in memory for so long; 0: never
+  prefix: String = ""   // with a store: written before every key
+  failed: (fn(Error))? = none // told when a store or a refresh in the background fails
+}
+
+// How one entry is kept: put_with, remember_with.
+type Keep {
+  ttl: Int = 0             // its time; 0: the cache's own; cache.FOREVER: no end
+  idle: Int = 0            // leaves when nobody asked for so long; 0: the cache's own
+  fresh: Int = 0           // older than this, it's still given, and computed again behind
+  weight: Int = 0          // how much of `Settings.weight` it takes; 0: by the weighing function, or 1
+  tags: List[String] = []  // forget_tag removes all the entries of a tag
+}
+
+// What a cache did, since it started or since reset_stats.
+type Stats {
+  hits: Int = 0
+  misses: Int = 0
+  puts: Int = 0
+  evicted: Int = 0
+  expired: Int = 0
+  loads: Int = 0        // computations that gave a value
+  load_failures: Int = 0
+  load_ms: Int = 0      // the time of all computations together
+  shared: Int = 0       // answers from a computation that another process made
+  entries: Int = 0      // now
+  weight: Int = 0       // now
+
+  // The part of the questions that found something, from 0.0 to 1.0.
+  fn hit_ratio(self) -> Float {
+    let asked = self.hits + self.misses
+    asked == 0 ? 0.0 : self.hits.to_float() / asked.to_float()
+  }
+
+  // How long a computation takes, in ms.
+  fn average_load(self) -> Float {
+    let made = self.loads + self.load_failures
+    made == 0 ? 0.0 : self.load_ms.to_float() / made.to_float()
+  }
+}
+
+type Entry[K: Key, V] {
+  key: K
+  value: V
+  version: Int = 0 // which writing it's from: a later one has a higher number
+}
+
+// ================================================================ Local
+
+let WINDOW = 0 // the only line of Lru and Fifo; the newcomers of Lfu
+let TRIAL = 1  // Lfu: out of the window, and not asked for since
+let PROVEN = 2 // Lfu: asked for again
+
+// Longer times and heavier weights count as this: sums of them still fit.
+let MOST = 1_000_000_000_000_000
+
+/*
+  Entries in the order they'll leave. An entry that's asked for is written
+  again at the end, and its old place no longer counts: `Local.at` says which
+  place is the right one. So a hit is one write, and nothing has to be moved.
+*/
+type Line {
+  log: List[Int] = []
+  head: Int = 0  // no place before it counts
+  room: Int = 64 // at this length, the places that don't count are dropped
+}
+
+/*
+  A cache for one process: a plain value. `find` looks up and leaves what it
+  found in `found`, because a function that changes its value can't also give
+  one back.
+
+    var seen: cache.Local[String, Int] = cache.local(1_000)
+    seen.put("latte", 525, 60_000)
+    seen.find("latte")
+    print(seen.found ?? 0)
+
+  An entry is a number `i`, its place in all the lists below. When one
+  leaves, the last entry takes its place, so the lists have no holes.
+*/
+type Local[K: Key, V] {
+  settings: Settings
+  weigh: (fn(K, V) -> Int)? = none
+  tell: (fn(K, V, Why))? = none
+  did: Stats = Stats()
+
+  found: V? = none  // what the last `find`, `take` or `remember` found
+  old: Bool = false // whether it's older than its `fresh`
+  version: Int = 0  // and which writing it's from
+
+  index: Map[K, Int] = {}
+  keys: List[K] = []
+  values: List[V] = []
+  weights: List[Int] = []
+  versions: List[Int] = []
+  writes: Int = 0
+  at: List[Int] = [] // its position in its line * 4 + the line
+
+  window: Line = Line()
+  trial: Line = Line()
+  proven: Line = Line()
+  sizes: List[Int] = [0, 0, 0] // the weight in each line
+  window_room: Int = MOST
+  proven_room: Int = MOST
+  next: Int = -1 // what `look_out` found
+
+  // Lfu only.
+  counts: cache_sketch.Sketch
+  seed: Int
+  hashes: List[Int] = []
+
+  // Filled from the first entry on that has a time.
+  timed: Bool = false
+  ends: List[Int] = []             // when its time is over; 0: never
+  idles: List[Int] = []            // how long without a question; 0: any
+  asked: List[Int] = []            // the last question
+  stales: List[Int] = []           // from when on it's old; 0: never
+  due: List[Int] = []              // the sweep that looks at it; 0: none
+  sweeps: Map[Int, List[Int]] = {} // the entries each sweep looks at
+  listed: Int = 0                  // how many are in `sweeps`
+  swept: Int = 0                   // the last sweep
+
+  tagged: Map[String, Map[K, Bool]] = {}
+  tags_of: Map[K, List[String]] = {}
+
+  // ------------------------------------------------ asking
+
+  // Looks `key` up: the value is in `found`, or none. Counts as a use.
+  var fn find(self, key: K) {
+    let i = self.index[key] ?? -1
+
+    if self.settings.policy == Lfu {
+      self.counts.add(cache_sketch.hash("{key}", self.seed))
+    }
+
+    if i < 0 {
+      self.miss()
+      return
+    }
+
+    if self.timed {
+      let now = time.now_ms()
+      if self.over(i, now) {
+        self.drop(i, Expired)
+        self.miss()
+        return
+      }
+      self.asked[i] = now
+      self.old = self.stales[i] > 0 and self.stales[i] <= now
+    }
+
+    self.did.hits += 1
+    self.used(i)
+    self.version = self.versions[i]
+    self.found = self.values[i]
+  }
+
+  private var fn miss(self) {
+    self.did.misses += 1
+    self.old = false
+    self.version = 0
+    self.found = none
+  }
+
+  // The value, without counting it as a use.
+  fn peek(self, key: K) -> V? {
+    let i = self.index[key] ?? -1
+    if i < 0 or (self.timed and self.over(i, time.now_ms())) {
+      return none
+    }
+    self.values[i]
+  }
+
+  fn has(self, key: K) -> Bool {
+    let i = self.index[key] ?? -1
+    i >= 0 and not (self.timed and self.over(i, time.now_ms()))
+  }
+
+  // The milliseconds `key` has left: -1 without an end, none when it isn't there.
+  fn expires_in(self, key: K) -> Int? {
+    let i = self.index[key] ?? -1
+    if i < 0 {
+      return none
+    }
+    let end = self.timed ? self.end_of(i) : 0
+    if end == 0 {
+      return -1
+    }
+    let left = end - time.now_ms()
+    if left <= 0 {
+      return none
+    }
+    left
+  }
+
+  // Whether `key` is there, but older than its `fresh`.
+  fn is_old(self, key: K) -> Bool {
+    let i = self.index[key] ?? -1
+    i >= 0 and self.timed and self.stales[i] > 0 and self.stales[i] <= time.now_ms()
+  }
+
+  fn len(self) -> Int {
+    self.keys.len()
+  }
+
+  // The weight of all entries together (their number, when nothing is weighed).
+  fn weight(self) -> Int {
+    self.sizes[WINDOW] + self.sizes[TRIAL] + self.sizes[PROVEN]
+  }
+
+  // Every entry whose time isn't over, the next to leave first.
+  fn entries(self) -> List[Entry[K, V]] {
+    var out: List[Entry[K, V]] = []
+    for i in self.in_order() {
+      out.push(Entry(self.keys[i], self.values[i], self.versions[i]))
+    }
+    out
+  }
+
+  // The key of the entry that would leave next, if one had to.
+  fn next_out(self) -> K? {
+    match self.in_order().first() {
+      some(i) -> self.keys[i]
+      none -> none
+    }
+  }
+
+  // As `find`, but it doesn't count as a use. `version` is 0 when it isn't there.
+  var fn look(self, key: K) {
+    let there = self.has(key)
+    let i = self.index[key] ?? -1
+    self.old = self.is_old(key)
+    self.version = there ? self.versions[i] : 0
+    self.found = self.peek(key)
+  }
+
+  fn stats(self) -> Stats {
+    var s = self.did
+    s.entries = self.len()
+    s.weight = self.weight()
+    s
+  }
+
+  private fn in_order(self) -> List[Int] {
+    let now = self.timed ? time.now_ms() : 0
+    var out: List[Int] = []
+    for l in (self.settings.policy == Lfu ? [TRIAL, PROVEN, WINDOW] : [WINDOW]) {
+      let line = self.line(l)
+      for p in line.head..line.log.len() {
+        let i = line.log[p]
+        if self.stands(i, p, l) and not (self.timed and self.over(i, now)) {
+          out.push(i)
+        }
+      }
+    }
+    out
+  }
+
+  // ------------------------------------------------ putting
+
+  // Keeps `value` for `ms` milliseconds. With 0 or less its time is already
+  // over: `key` is forgotten.
+  var fn put(self, key: K, value: V, ms: Int) {
+    if ms <= 0 {
+      self.forget(key)
+      return
+    }
+    self.put_with(key, value, Keep(ttl: ms))
+  }
+
+  // Keeps `value` for the cache's own time (`Settings.ttl`).
+  var fn set(self, key: K, value: V) {
+    self.put_with(key, value, Keep())
+  }
+
+  // Keeps `value` until its room is needed.
+  var fn forever(self, key: K, value: V) {
+    self.put_with(key, value, Keep(ttl: FOREVER))
+  }
+
+  var fn put_with(self, key: K, value: V, keep: Keep) {
+    self.place(key, value, settled(self.settings, self.weigh, key, value, keep))
+    self.sweep()
+  }
+
+  // Finds `key`, or computes it and keeps it for `ms`. The value is in `found`.
+  var fn remember(self, key: K, ms: Int, make: fn() -> V) {
+    self.find(key)
+    match self.found {
+      some(_) -> {}
+      none -> {
+        let value = make()
+        self.put(key, value, ms)
+        self.found = value
+      }
+    }
+  }
+
+  // The time of `key` starts again: `ms` from now.
+  var fn touch(self, key: K, ms: Int) {
+    let i = self.index[key] ?? -1
+    if i >= 0 and self.has(key) {
+      self.times(i, Keep(ttl: capped(ms), idle: self.timed ? self.idles[i] : 0))
+    }
+  }
+
+  // Another value for an entry that's there, with the time and the tags it had.
+  var fn swap(self, key: K, value: V, weight: Int) {
+    let i = self.index[key] ?? -1
+    if i < 0 {
+      return
+    }
+    self.did.puts += 1
+    self.writes += 1
+    self.leaves(key, self.values[i], Replaced)
+
+    let heavy = self.settings.weight > 0 ? weight : 1
+    self.sizes[self.at[i] & 3] += heavy - self.weights[i]
+    self.weights[i] = heavy
+    self.values[i] = value
+    self.versions[i] = self.writes
+    self.used(i)
+    self.settle()
+  }
+
+  // `keep` is settled: each setting has its final value.
+  private var fn place(self, key: K, value: V, keep: Keep) {
+    self.did.puts += 1
+    self.writes += 1
+
+    let most = self.settings.entries
+    let max = self.settings.weight
+    let i = self.index[key] ?? -1
+
+    // Heavier than the whole cache.
+    if max > 0 and keep.weight > max {
+      if i >= 0 {
+        self.drop(i, Replaced)
+      }
+      self.leaves(key, value, Evicted)
+      return
+    }
+
+    if i >= 0 {
+      self.replace(i, value, keep)
+      return
+    }
+
+    // A newcomer often takes the place of the entry that leaves for it.
+    if self.settings.policy != Lfu {
+      while (most > 0 and self.keys.len() >= most) or (max > 0 and self.sizes[WINDOW] + keep.weight > max) {
+        self.look_out(WINDOW)
+        let out = self.next
+        if self.keys.len() == most and (max == 0 or self.sizes[WINDOW] - self.weights[out] + keep.weight <= max) {
+          self.clear(out, Evicted)
+          self.fill(out, key, value, keep)
+          return
+        }
+        self.drop(out, Evicted)
+      }
+    }
+
+    self.keys.push(key)
+    self.values.push(value)
+    self.weights.push(0)
+    self.versions.push(0)
+    self.at.push(0)
+    if self.settings.policy == Lfu {
+      let hash = cache_sketch.hash("{key}", self.seed)
+      self.counts.add(hash)
+      self.hashes.push(hash)
+    }
+    if self.timed {
+      self.ends.push(0)
+      self.idles.push(0)
+      self.asked.push(0)
+      self.stales.push(0)
+      self.due.push(0)
+    }
+    self.fill(self.keys.len() - 1, key, value, keep)
+    self.settle()
+  }
+
+  private var fn replace(self, i: Int, value: V, keep: Keep) {
+    let late = self.timed and self.over(i, time.now_ms())
+    self.leaves(self.keys[i], self.values[i], late ? Expired : Replaced)
+
+    self.sizes[self.at[i] & 3] += keep.weight - self.weights[i]
+    self.weights[i] = keep.weight
+    self.values[i] = value
+    self.versions[i] = self.writes
+    self.times(i, keep)
+    self.retag(self.keys[i], keep.tags)
+
+    if self.settings.policy == Lfu {
+      self.counts.add(self.hashes[i])
+    }
+    self.used(i)
+    self.settle()
+  }
+
+  // Writes a new entry at the place `i`.
+  private var fn fill(self, i: Int, key: K, value: V, keep: Keep) {
+    self.index[key] = i
+    self.keys[i] = key
+    self.values[i] = value
+    self.weights[i] = keep.weight
+    self.versions[i] = self.writes
+    self.sizes[WINDOW] += keep.weight
+    self.enter(i, WINDOW)
+    self.times(i, keep)
+    self.retag(key, keep.tags)
+  }
+
+  // ------------------------------------------------ leaving
+
+  var fn forget(self, key: K) {
+    let i = self.index[key] ?? -1
+    if i >= 0 {
+      self.drop(i, Forgotten)
+    }
+  }
+
+  // Finds `key` (the value is in `found`) and forgets it.
+  var fn take(self, key: K) {
+    self.find(key)
+    self.forget(key)
+  }
+
+  // Forgets every entry put with the tag `name`.
+  var fn forget_tag(self, name: String) {
+    let held = self.tagged[name] ?? {}
+    for key in held.keys() {
+      self.forget(key)
+    }
+  }
+
+  // Forgets everything. The counts of `stats` go on.
+  var fn flush(self) {
+    match self.tell {
+      some(f) -> {
+        for e in self.entries() {
+          f(e.key, e.value, Forgotten)
+        }
+      }
+      none -> {}
+    }
+
+    var empty: Local[K, V] = Local(
+      settings: self.settings,
+      weigh: self.weigh,
+      tell: self.tell,
+      did: self.did,
+      writes: self.writes,
+      window_room: self.window_room,
+      proven_room: self.proven_room,
+      counts: self.counts,
+      seed: self.seed
+    )
+    empty.found = self.found
+    self = empty
+  }
+
+  // Another size: at most `entries` and `weight` (0: no limit).
+  var fn resize(self, entries: Int, weight: Int) {
+    self.settings.entries = entries
+    self.settings.weight = weight
+    self.rooms()
+    self.settle()
+  }
+
+  // Every entry that leaves is told: which one, and why.
+  var fn on_leave(self, tell: fn(K, V, Why)) {
+    self.tell = tell
+  }
+
+  // How heavy an entry is, when `Keep.weight` doesn't say it.
+  var fn weigh_by(self, weigh: fn(K, V) -> Int) {
+    self.weigh = weigh
+  }
+
+  var fn reset_stats(self) {
+    self.did = Stats()
+  }
+
+  private var fn leaves(self, key: K, value: V, why: Why) {
+    if why == Evicted {
+      self.did.evicted += 1
+    } else if why == Expired {
+      self.did.expired += 1
+    }
+    match self.tell {
+      some(f) -> f(key, value, why)
+      none -> {}
+    }
+  }
+
+  // Entry `i` leaves. Its place is still to be filled.
+  private var fn clear(self, i: Int, why: Why) {
+    let key = self.keys[i]
+    self.leaves(key, self.values[i], why)
+    self.index.remove(key)
+    self.sizes[self.at[i] & 3] -= self.weights[i]
+    self.at[i] = -1
+    self.retag(key, [])
+  }
+
+  // Entry `i` leaves, and the last one takes its place.
+  private var fn drop(self, i: Int, why: Why) {
+    self.clear(i, why)
+
+    let last = self.keys.len() - 1
+    if i != last {
+      let key = self.keys[last]
+      self.index[key] = i
+      self.keys[i] = key
+      self.values[i] = self.values[last]
+      self.weights[i] = self.weights[last]
+      self.versions[i] = self.versions[last]
+
+      let at = self.at[last]
+      self.at[i] = at
+      match at & 3 {
+        0 -> self.window.log[at >> 2] = i
+        1 -> self.trial.log[at >> 2] = i
+        _ -> self.proven.log[at >> 2] = i
+      }
+      if self.settings.policy == Lfu {
+        self.hashes[i] = self.hashes[last]
+      }
+      if self.timed {
+        self.ends[i] = self.ends[last]
+        self.idles[i] = self.idles[last]
+        self.asked[i] = self.asked[last]
+        self.stales[i] = self.stales[last]
+        self.due[i] = 0
+      }
+    }
+
+    self.keys.truncate(last)
+    self.values.truncate(last)
+    self.weights.truncate(last)
+    self.versions.truncate(last)
+    self.at.truncate(last)
+    self.hashes.truncate(self.hashes.len() > last ? last : self.hashes.len())
+    if self.timed {
+      self.ends.truncate(last)
+      self.idles.truncate(last)
+      self.asked.truncate(last)
+      self.stales.truncate(last)
+      self.due.truncate(last)
+      if i != last {
+        self.list(i)
+      }
+    }
+  }
+
+  // ------------------------------------------------ the order of leaving
+
+  // Whether the place `p` of the line `l` is where entry `i` stands.
+  private fn stands(self, i: Int, p: Int, l: Int) -> Bool {
+    i < self.at.len() and self.at[i] == p * 4 + l
+  }
+
+  private fn line(self, l: Int) -> Line {
+    match l {
+      0 -> self.window
+      1 -> self.trial
+      _ -> self.proven
+    }
+  }
+
+  // Entry `i` goes to the end of the line `l`.
+  private var fn enter(self, i: Int, l: Int) {
+    var full = false
+    match l {
+      0 -> {
+        self.at[i] = self.window.log.len() * 4
+        self.window.log.push(i)
+        full = self.window.log.len() >= self.window.room
+      }
+      1 -> {
+        self.at[i] = self.trial.log.len() * 4 + 1
+        self.trial.log.push(i)
+        full = self.trial.log.len() >= self.trial.room
+      }
+      _ -> {
+        self.at[i] = self.proven.log.len() * 4 + 2
+        self.proven.log.push(i)
+        full = self.proven.log.len() >= self.proven.room
+      }
+    }
+    if full {
+      self.tidy(l)
+    }
+  }
+
+  // Writes the line `l` again, with only the places that count.
+  private var fn tidy(self, l: Int) {
+    let line = self.line(l)
+    var log: List[Int] = []
+    for p in line.head..line.log.len() {
+      let i = line.log[p]
+      if self.stands(i, p, l) {
+        self.at[i] = log.len() * 4 + l
+        log.push(i)
+      }
+    }
+
+    let room = log.len() * 4 + 64
+    match l {
+      0 -> self.window = Line(log, 0, room)
+      1 -> self.trial = Line(log, 0, room)
+      _ -> self.proven = Line(log, 0, room)
+    }
+  }
+
+  // The first entry of the line `l` goes in `next`, or -1.
+  private var fn look_out(self, l: Int) {
+    let line = self.line(l)
+    var p = line.head
+    let end = line.log.len()
+    while p < end and not self.stands(line.log[p], p, l) {
+      p += 1
+    }
+    self.next = p < end ? line.log[p] : -1
+
+    match l {
+      0 -> self.window.head = p
+      1 -> self.trial.head = p
+      _ -> self.proven.head = p
+    }
+  }
+
+  private var fn move(self, i: Int, l: Int) {
+    self.sizes[self.at[i] & 3] -= self.weights[i]
+    self.sizes[l] += self.weights[i]
+    self.enter(i, l)
+  }
+
+  // Entry `i` was asked for.
+  private var fn used(self, i: Int) {
+    let at = self.at[i]
+    let l = at & 3
+
+    match self.settings.policy {
+      Fifo -> {}
+
+      Lru -> {
+        if at != (self.window.log.len() - 1) * 4 {
+          self.enter(i, WINDOW)
+        }
+      }
+
+      Lfu -> {
+        if l != TRIAL {
+          self.enter(i, l)
+          return
+        }
+        self.move(i, PROVEN)
+        while self.sizes[PROVEN] > self.proven_room {
+          self.look_out(PROVEN)
+          self.move(self.next, TRIAL)
+        }
+      }
+    }
+  }
+
+  private fn full(self) -> Bool {
+    let most = self.settings.entries
+    let max = self.settings.weight
+    (most > 0 and self.keys.len() > most) or (max > 0 and self.weight() > max)
+  }
+
+  // Makes the cache fit its size again.
+  private var fn settle(self) {
+    // Lfu: the oldest newcomer against the entry that would leave. The one
+    // that was asked for more often stays.
+    while self.settings.policy == Lfu and self.sizes[WINDOW] > self.window_room {
+      self.look_out(WINDOW)
+      let new = self.next
+      if not self.full() {
+        self.move(new, TRIAL)
+        continue
+      }
+
+      self.look_out(TRIAL)
+      if self.next < 0 {
+        self.look_out(PROVEN)
+      }
+      let old = self.next
+      if old >= 0 and self.counts.count(self.hashes[new]) > self.counts.count(self.hashes[old]) {
+        self.move(new, TRIAL)
+        self.drop(old, Evicted)
+      } else {
+        self.drop(new, Evicted)
+      }
+    }
+
+    while self.full() {
+      self.look_out(TRIAL)
+      if self.next < 0 {
+        self.look_out(PROVEN)
+      }
+      if self.next < 0 {
+        self.look_out(WINDOW)
+      }
+      self.drop(self.next, Evicted)
+    }
+  }
+
+  // Lfu: how much goes in the window, and in the proven part of the rest.
+  private var fn rooms(self) {
+    let s = self.settings
+    let all = s.weight > 0 ? s.weight : s.entries
+    if all <= 0 {
+      return
+    }
+    let window = all / 100 * s.window + all % 100 * s.window / 100
+    self.window_room = window < 1 ? 1 : window
+    self.proven_room = (all - self.window_room) / 100 * s.shielded + (all - self.window_room) % 100 * s.shielded / 100
+    if s.policy == Lfu {
+      self.counts = cache_sketch.make(s.entries > 0 ? s.entries : 10_000, s.sample)
+    }
+  }
+
+  // ------------------------------------------------ times
+
+  // When entry `i` has to leave; 0: never.
+  private fn end_of(self, i: Int) -> Int {
+    let end = self.ends[i]
+    let idle = self.idles[i]
+    if idle == 0 {
+      return end
+    }
+    let quiet = self.asked[i] + idle
+    end == 0 or quiet < end ? quiet : end
+  }
+
+  private fn over(self, i: Int, now: Int) -> Bool {
+    let end = self.end_of(i)
+    end > 0 and end <= now
+  }
+
+  // Entry `i` starts its time now.
+  private var fn times(self, i: Int, keep: Keep) {
+    if not self.timed {
+      if keep.ttl == 0 and keep.idle == 0 and keep.fresh == 0 {
+        return
+      }
+      let n = self.keys.len()
+      self.timed = true
+      self.ends = List.filled(n, 0)
+      self.idles = List.filled(n, 0)
+      self.asked = List.filled(n, 0)
+      self.stales = List.filled(n, 0)
+      self.due = List.filled(n, 0)
+      self.swept = time.now_ms() / self.settings.sweep
+    }
+
+    let now = time.now_ms()
+    self.ends[i] = keep.ttl > 0 ? now + keep.ttl : 0
+    self.idles[i] = keep.idle
+    self.asked[i] = now
+    self.stales[i] = keep.fresh > 0 ? now + keep.fresh : 0
+    self.list(i)
+  }
+
+  // Entry `i` will be looked at by the first sweep after its end. One that's
+  // already listed for an earlier sweep stays there: that sweep lists it again.
+  private var fn list(self, i: Int) {
+    let end = self.end_of(i)
+    if end == 0 {
+      return
+    }
+    var sweep = end / self.settings.sweep + 1
+    if sweep <= self.swept {
+      sweep = self.swept + 1
+    }
+    if self.due[i] > 0 and self.due[i] <= sweep {
+      return
+    }
+
+    self.due[i] = sweep
+    var entries = self.sweeps[sweep] ?? []
+    entries.push(i)
+    self.sweeps[sweep] = entries
+    self.listed += 1
+
+    // Mostly entries that left, or were listed twice: once more, without them.
+    if self.listed > self.keys.len() * 4 + 64 {
+      self.sweeps = {}
+      self.listed = 0
+      self.due = List.filled(self.keys.len(), 0)
+      for j in 0..self.keys.len() {
+        self.list(j)
+      }
+    }
+  }
+
+  // Lets the entries go whose time is over. `put` does it by itself, once per
+  // `Settings.sweep`.
+  var fn sweep(self) {
+    if not self.timed {
+      return
+    }
+    let now = time.now_ms()
+    let last = now / self.settings.sweep
+    if last <= self.swept {
+      return
+    }
+
+    // The sweeps that have entries, or each one since the last, whichever is less.
+    var todo: List[Int] = []
+    if last - self.swept > self.sweeps.len() {
+      for s in self.sweeps.keys() {
+        if s <= last {
+          todo.push(s)
+        }
+      }
+    } else {
+      for s in self.swept + 1..last + 1 {
+        todo.push(s)
+      }
+    }
+    self.swept = last
+
+    for s in todo {
+      let entries = self.sweeps[s] ?? []
+      self.sweeps.remove(s)
+      self.listed -= entries.len()
+
+      for i in entries {
+        if i < self.due.len() and self.due[i] == s {
+          self.due[i] = 0
+          if self.over(i, now) {
+            self.drop(i, Expired)
+          } else {
+            self.list(i)
+          }
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------ tags
+
+  // `key` has these tags, and no others.
+  private var fn retag(self, key: K, tags: List[String]) {
+    if self.tags_of.len() > 0 {
+      for name in self.tags_of[key] ?? [] {
+        var held = self.tagged[name] ?? {}
+        held.remove(key)
+        self.tagged[name] = held
+        if (self.tagged[name] ?? {}).len() == 0 {
+          self.tagged.remove(name)
+        }
+      }
+      self.tags_of.remove(key)
+    }
+
+    if tags.len() > 0 {
+      self.tags_of[key] = tags
+      for name in tags {
+        var held = self.tagged[name] ?? {}
+        held[key] = true
+        self.tagged[name] = held
+      }
+    }
+  }
+}
+
+// A cache for this process alone, of at most `entries` entries.
+fn local[K: Key, V](entries: Int) -> Local[K, V] {
+  local_with(Settings(entries: entries))
+}
+
+fn local_with[K: Key, V](settings: Settings) -> Local[K, V] {
+  var s = settings
+  s.entries = s.entries < 0 ? 0 : s.entries
+  s.weight = s.weight < 0 ? 0 : capped(s.weight)
+  s.window = percent(s.window)
+  s.shielded = percent(s.shielded)
+  s.sample = s.sample < 1 ? 1 : s.sample
+  s.sweep = s.sweep < 1 ? 1 : s.sweep
+
+  var c: Local[K, V] = Local(
+    settings: s,
+    counts: cache_sketch.make(1, 1),
+    seed: math.random_int(1, MOST)
+  )
+  c.resize(s.entries, s.weight)
+  c
+}
+
+// `keep` with the cache's own settings where it says nothing.
+private fn settled[K: Key, V](s: Settings, weigh: (fn(K, V) -> Int)?, key: K, value: V, keep: Keep) -> Keep {
+  var k = keep
+  if s.weight == 0 {
+    k.weight = 1
+  } else if k.weight == 0 {
+    k.weight = match weigh {
+      some(f) -> f(key, value)
+      none -> 1
+    }
+  }
+  k.weight = capped(k.weight)
+  k.ttl = capped(k.ttl == 0 ? s.ttl : k.ttl)
+  k.idle = capped(k.idle == 0 ? s.idle : k.idle)
+  k.fresh = capped(k.fresh)
+  k
+}
+
+private fn capped(n: Int) -> Int {
+  if n < 0 {
+    return 0
+  }
+  n > MOST ? MOST : n
+}
+
+private fn percent(n: Int) -> Int {
+  if n < 0 {
+    return 0
+  }
+  n > 100 ? 100 : n
+}
+
+// ================================================================ the keeper
+
+// What `find` answers.
+type Got[V] {
+  value: V? = none
+  old: Bool = false
+  version: Int = 0
+}
+
+// Whose turn it is to compute a value.
+enum Turn[V] {
+  Here(value: V)     // nobody's: it's there
+  Yours(flight: Int) // the asker's
+  Busy               // somebody computes it already (asked by a refresh, which doesn't wait)
+  Broken(why: Error) // the computation it waited for failed
+}
+
+// What an answer is about, for a cache whose entries are in a store.
+enum Seen {
+  Hit
+  Miss
+}
+
+/*
+  The questions to the keeper, in the order they come. A send and the next
+  question of the same process are never swapped, so `put` needn't wait for an
+  answer: a `get` after it finds the value.
+*/
+enum Ask[K: Key, V] {
+  Find(key: K, answer: Channel[Got[V]])
+  Many(keys: List[K], answer: Channel[Map[K, V]])
+  Peek(key: K, answer: Channel[Got[V]])
+  Time(key: K, answer: Channel[Got[Int]])
+  Take(key: K, answer: Channel[Got[V]])
+  Put(key: K, value: V, keep: Keep)
+  PutIf(key: K, value: V, keep: Keep, version: Int, answer: Channel[Bool])
+  Touch(key: K, ms: Int, answer: Channel[Bool])
+  Forget(key: K, answer: Channel[Bool])
+  ForgetIf(entries: Map[K, Int], answer: Channel[Int])
+  ForgetTag(name: String)
+  Flush
+  All(answer: Channel[List[Entry[K, V]]])
+  Next(answer: Channel[Got[K]])
+  Resize(entries: Int, weight: Int)
+  Report(answer: Channel[Stats])
+  ResetStats
+  Note(seen: Seen)
+
+  Finish(key: K, flight: Int, value: V, keep: Keep, ms: Int, store: Bool)
+  Fail(flight: Int, why: Error, ms: Int)
+  Gone(flight: Int) // the process that computed ended without a value
+  Current(flight: Int, answer: Channel[Bool])
+
+  Grab(name: String, owner: Int, ms: Int, queue: Bool, answer: Channel[Bool])
+  Renew(name: String, owner: Int, ms: Int, answer: Channel[Bool])
+  Release(name: String, owner: Int, answer: Channel[Bool])
+
+  Fetch // an errand waits in the other channel
+}
+
+/*
+  Questions with a process or a function in them. They have a channel of their
+  own, because BinX has to look for loops in a channel that can carry one,
+  and copies what it could otherwise hand over: `get` shouldn't pay for that.
+*/
+enum Errand[K: Key, V] {
+  Lead(key: K, who: Process, refresh: Bool, answer: Channel[Turn[V]])
+  Change(key: K, start: V, keep: Keep, change: fn(V) -> V, answer: Channel[Got[V]])
+  Listen(left: Channel[Leaver[K, V]])
+}
+
+// An entry that left, on its way to the functions of `on_leave`.
+type Leaver[K: Key, V] {
+  key: K
+  value: V
+  why: Why
+}
+
+// What stays when the keeper has to start again.
+type Memo[K: Key, V] {
+  leavers: List[Channel[Leaver[K, V]]]
+  entries: Int
+  weight: Int
+}
+
+// One computation, and who waits for it.
+type Flight[K: Key, V] {
+  key: K
+  who: Process
+  waiting: List[Waiter[V]] = []
+  watch: Process? = none // tells when `who` ends, once somebody waits
+}
+
+type Waiter[V] {
+  who: Process
+  answer: Channel[Turn[V]]
+}
+
+type Held {
+  owner: Int
+  until: Int // 0: until it's released
+  waiting: List[Queued] = []
+}
+
+type Queued {
+  owner: Int
+  ms: Int
+  answer: Channel[Bool]
+}
+
+type Keeper[K: Key, V] {
+  inbox: Channel[Ask[K, V]]
+  errands: Channel[Errand[K, V]]
+  shelf: Local[K, V]
+
+  flights: Map[Int, Flight[K, V]] = {}
+  flying: Map[K, Int] = {}         // the flight whose value will be kept
+  last_flight: Int = 0
+  tag_cuts: Map[String, Int] = {}  // flights up to this one started before the tag was forgotten
+  landed: List[Waiter[V]] = []     // who waited for the last flight that ended
+  many_flights: Int = 64           // at so many, the ones nobody will finish are dropped
+
+  locks: Map[String, Held] = {}
+  many_locks: Int = 64
+  queued: Int = 0                  // how many wait for a lock
+
+  leavers: List[Channel[Leaver[K, V]]] = []
+  memo: Channel[Memo[K, V]]
+
+  // How long the keeper may sleep: 0, until somebody asks.
+  fn nap(self) -> Int {
+    var ms = self.shelf.listed > 0 ? self.shelf.settings.sweep : 0
+    if self.queued > 0 {
+      let now = time.now_ms()
+      for held in self.locks.values() {
+        if held.waiting.len() > 0 and held.until > 0 {
+          let left = held.until > now ? held.until - now : 1
+          ms = ms == 0 or left < ms ? left : ms
+        }
+      }
+    }
+    ms
+  }
+
+  // What has to be done without a question: expired entries, expired locks.
+  var fn chores(self) {
+    self.shelf.sweep()
+
+    if self.queued > 0 {
+      let now = time.now_ms()
+      for name in self.locks.keys() {
+        match self.locks[name] {
+          some(held) -> if held.waiting.len() > 0 and held.until > 0 and held.until <= now {
+            self.pass_on(name)
+          }
+          none -> {}
+        }
+      }
+    }
+  }
+
+  var fn hear(self, ask: Ask[K, V]) {
+    match ask {
+      Find(key, answer) -> {
+        self.shelf.find(key)
+        let old = self.shelf.old and not self.flying.has(key)
+        answer.send(Got(self.shelf.found, old, self.shelf.version))
+      }
+
+      Many(keys, answer) -> {
+        var out: Map[K, V] = {}
+        for key in keys {
+          self.shelf.find(key)
+          match self.shelf.found {
+            some(v) -> out[key] = v
+            none -> {}
+          }
+        }
+        answer.send(out)
+      }
+
+      Peek(key, answer) -> {
+        self.shelf.look(key)
+        answer.send(Got(self.shelf.found, self.shelf.old, self.shelf.version))
+      }
+
+      Time(key, answer) -> answer.send(Got(self.shelf.expires_in(key)))
+
+      Take(key, answer) -> {
+        self.shelf.take(key)
+        self.flying.remove(key)
+        answer.send(Got(self.shelf.found))
+      }
+
+      Put(key, value, keep) -> {
+        self.flying.remove(key)
+        self.shelf.put_with(key, value, keep)
+      }
+
+      PutIf(key, value, keep, version, answer) -> {
+        self.shelf.look(key)
+        let same = self.shelf.version == version
+        if same {
+          self.flying.remove(key)
+          if version == 0 {
+            self.shelf.put_with(key, value, keep)
+          } else {
+            self.shelf.swap(key, value, keep.weight)
+          }
+        }
+        answer.send(same)
+      }
+
+      Touch(key, ms, answer) -> {
+        let there = self.shelf.has(key)
+        self.shelf.touch(key, ms)
+        answer.send(there)
+      }
+
+      Forget(key, answer) -> {
+        let there = self.shelf.has(key)
+        self.shelf.forget(key)
+        self.flying.remove(key)
+        answer.send(there)
+      }
+
+      ForgetIf(entries, answer) -> {
+        var n = 0
+        for key in entries.keys() {
+          self.shelf.look(key)
+          if self.shelf.version == (entries[key] ?? 0) {
+            self.shelf.forget(key)
+            self.flying.remove(key)
+            n += 1
+          }
+        }
+        answer.send(n)
+      }
+
+      ForgetTag(name) -> {
+        self.shelf.forget_tag(name)
+        if self.flights.len() > 0 {
+          self.tag_cuts[name] = self.last_flight
+        }
+      }
+
+      Flush -> {
+        self.shelf.flush()
+        self.flying = {}
+      }
+
+      All(answer) -> answer.send(self.shelf.entries())
+
+      Next(answer) -> answer.send(Got(self.shelf.next_out()))
+
+      Resize(entries, weight) -> {
+        self.shelf.resize(entries, weight)
+        self.remember_me()
+      }
+
+      Report(answer) -> answer.send(self.shelf.stats())
+
+      ResetStats -> self.shelf.reset_stats()
+
+      Note(seen) -> match seen {
+        Hit -> self.shelf.did.hits += 1
+        Miss -> self.shelf.did.misses += 1
+      }
+
+      Finish(key, flight, value, keep, ms, store) -> self.finish(key, flight, value, keep, ms, store)
+
+      Fail(flight, why, ms) -> {
+        self.shelf.did.load_failures += 1
+        self.shelf.did.load_ms += ms
+        self.land(flight)
+        for w in self.landed {
+          w.answer.send(Broken(why))
+        }
+      }
+
+      Gone(flight) -> self.gone(flight)
+
+      Current(flight, answer) -> answer.send(self.is_current(flight))
+
+      Grab(name, owner, ms, queue, answer) -> self.grab(name, Queued(owner, ms, answer), queue)
+
+      Renew(name, owner, ms, answer) -> {
+        var held = self.locks[name] ?? Held(0, 1)
+        let mine = held.owner == owner and not is_over(held)
+        if mine {
+          held.until = until(ms)
+          self.locks[name] = held
+        }
+        answer.send(mine)
+      }
+
+      Release(name, owner, answer) -> self.release(name, owner, answer)
+
+      Fetch -> match self.errands.receive_within(0).value() {
+        some(e) -> self.run(e)
+        none -> {}
+      }
+    }
+  }
+
+  // Sends each entry that leaves to all who listen.
+  private var fn listen(self) {
+    let leavers = self.leavers
+    self.shelf.on_leave(fn(key, value, why) {
+      for l in leavers {
+        l.send(Leaver(key, value, why))
+      }
+    })
+  }
+
+  // What the keeper would need if it had to start again.
+  private var fn remember_me(self) {
+    let _ = self.memo.receive_within(0)
+    self.memo.send(Memo(self.leavers, self.shelf.settings.entries, self.shelf.settings.weight))
+  }
+
+  // The first start, or one after a memory limit stopped the keeper. Then
+  // the entries are gone, but not who listens, nor another size.
+  var fn begin(self) {
+    match self.memo.receive_within(0).value() {
+      some(m) -> {
+        self.shelf.resize(m.entries, m.weight)
+        self.leavers = m.leavers
+        if m.leavers.len() > 0 {
+          self.listen()
+        }
+        // The notices of these errands may be lost: who sent them asks again.
+        while true {
+          match self.errands.receive_within(0) {
+            Message(_) -> {}
+            _ -> break
+          }
+        }
+      }
+      none -> {}
+    }
+    self.remember_me()
+  }
+
+  // The cache is closed: the processes started here end too.
+  var fn close(self) {
+    for f in self.flights.values() {
+      match f.watch {
+        some(p) -> p.stop()
+        none -> {}
+      }
+    }
+    for l in self.leavers {
+      l.close()
+    }
+  }
+
+  private var fn run(self, errand: Errand[K, V]) {
+    match errand {
+      Lead(key, who, refresh, answer) -> self.lead(key, Waiter(who, answer), refresh)
+
+      Change(key, start, keep, change, answer) -> {
+        self.flying.remove(key)
+        self.shelf.look(key)
+        let value = change(self.shelf.found ?? start)
+        if self.shelf.version == 0 {
+          self.shelf.put_with(key, value, keep)
+        } else {
+          self.shelf.swap(key, value, keep.weight)
+        }
+        answer.send(Got(value))
+      }
+
+      Listen(left) -> {
+        self.leavers.push(left)
+        self.listen()
+        self.remember_me()
+      }
+    }
+  }
+
+  // ------------------------------------------------ computations
+
+  /*
+    `asker` found nothing and wants to compute the value of `key`. The first
+    one may. The others wait, and get what the first one computes.
+  */
+  private var fn lead(self, key: K, asker: Waiter[V], refresh: Bool) {
+    self.shelf.look(key)
+    let old = self.shelf.old
+    match self.shelf.found {
+      some(v) -> if refresh and not old {
+        asker.answer.send(Busy)
+        return
+      } else if not refresh {
+        asker.answer.send(Here(v)) // it came between the two questions
+        return
+      }
+      none -> {}
+    }
+
+    let id = self.flying[key] ?? 0
+    match self.flights[id] {
+      some(f) -> {
+        var flight = f
+        if flight.who.ended() and flight.waiting.len() == 0 {
+          flight.who = asker.who
+          asker.answer.send(Yours(id))
+        } else if refresh {
+          asker.answer.send(Busy)
+        } else {
+          if flight.waiting.len() == 0 {
+            flight.watch = spawn mind(flight.who, self.inbox, id)
+          }
+          flight.waiting.push(asker)
+        }
+        self.flights[id] = flight
+      }
+
+      none -> {
+        self.last_flight += 1
+        self.flights[self.last_flight] = Flight(key, asker.who)
+        self.flying[key] = self.last_flight
+        asker.answer.send(Yours(self.last_flight))
+        self.clear_flights()
+      }
+    }
+  }
+
+  // The processes of some flights ended without a word, and nobody asked again.
+  private var fn clear_flights(self) {
+    if self.flights.len() < self.many_flights {
+      return
+    }
+    for id in self.flights.keys() {
+      match self.flights[id] {
+        some(f) -> if f.waiting.len() == 0 and f.who.ended() {
+          self.flights.remove(id)
+          if self.is_current_of(f.key, id) {
+            self.flying.remove(f.key)
+          }
+        }
+        none -> {}
+      }
+    }
+    self.many_flights = self.flights.len() * 2 + 64
+  }
+
+  private fn is_current_of(self, key: K, id: Int) -> Bool {
+    (self.flying[key] ?? 0) == id
+  }
+
+  // Whether what this flight computes may be kept: nobody put or forgot its
+  // key since it started.
+  private fn is_current(self, id: Int) -> Bool {
+    match self.flights[id] {
+      some(f) -> self.is_current_of(f.key, id)
+      none -> true
+    }
+  }
+
+  private var fn finish(self, key: K, id: Int, value: V, keep: Keep, ms: Int, store: Bool) {
+    self.shelf.did.loads += 1
+    self.shelf.did.load_ms += ms
+
+    var fresh = store and self.is_current(id)
+    for name in keep.tags {
+      if (self.tag_cuts[name] ?? 0) >= id and id > 0 {
+        fresh = false
+      }
+    }
+    if fresh {
+      self.shelf.put_with(key, value, keep)
+    }
+
+    self.land(id)
+    for w in self.landed {
+      self.shelf.did.shared += 1
+      w.answer.send(Here(value))
+    }
+  }
+
+  // The flight is over: who waited for it is in `landed`.
+  private var fn land(self, id: Int) {
+    self.landed = []
+    match self.flights[id] {
+      some(f) -> {
+        self.landed = f.waiting
+        match f.watch {
+          some(p) -> p.stop()
+          none -> {}
+        }
+        if self.is_current_of(f.key, id) {
+          self.flying.remove(f.key)
+        }
+        self.flights.remove(id)
+      }
+      none -> {}
+    }
+    if self.flights.len() == 0 {
+      self.tag_cuts = {}
+    }
+  }
+
+  // The process that computed ended without a value: the next one computes.
+  private var fn gone(self, id: Int) {
+    match self.flights[id] {
+      some(f) -> {
+        var flight = f
+        let next = flight.waiting.remove_at(0)
+        flight.who = next.who
+        flight.watch = none
+        if flight.waiting.len() > 0 {
+          flight.watch = spawn mind(next.who, self.inbox, id)
+        }
+        self.flights[id] = flight
+        next.answer.send(Yours(id))
+      }
+      none -> {}
+    }
+  }
+
+  // ------------------------------------------------ locks
+
+  private var fn grab(self, name: String, asker: Queued, queue: Bool) {
+    if self.locks.len() >= self.many_locks {
+      for other in self.locks.keys() {
+        let held = self.locks[other] ?? Held(0, 1)
+        if held.waiting.len() == 0 and is_over(held) {
+          self.locks.remove(other)
+        }
+      }
+      self.many_locks = self.locks.len() * 2 + 64
+    }
+
+    var held = self.locks[name] ?? Held(0, 1)
+    if held.waiting.len() == 0 and is_over(held) {
+      self.locks[name] = Held(asker.owner, until(asker.ms))
+      asker.answer.send(true)
+    } else if queue {
+      held.waiting.push(asker)
+      self.locks[name] = held
+      self.queued += 1
+    } else {
+      asker.answer.send(false)
+    }
+  }
+
+  // `owner` is done with the lock, or gave up waiting for it. 0: anybody's.
+  private var fn release(self, name: String, owner: Int, answer: Channel[Bool]) {
+    var held = self.locks[name] ?? Held(0, 1)
+    let mine = (owner == 0 or held.owner == owner) and not is_over(held)
+    if mine {
+      self.pass_on(name)
+    } else {
+      for i in 0..held.waiting.len() {
+        if held.waiting[i].owner == owner {
+          held.waiting.remove_at(i)
+          self.locks[name] = held
+          self.queued -= 1
+          break
+        }
+      }
+    }
+    answer.send(mine)
+  }
+
+  // The lock goes to the one that waits since the longest.
+  private var fn pass_on(self, name: String) {
+    var held = self.locks[name] ?? Held(0, 1)
+    if held.waiting.len() == 0 {
+      self.locks.remove(name)
+      return
+    }
+    let next = held.waiting.remove_at(0)
+    held.owner = next.owner
+    held.until = until(next.ms)
+    self.locks[name] = held
+    self.queued -= 1
+    next.answer.send(true)
+  }
+}
+
+private fn is_over(held: Held) -> Bool {
+  held.until > 0 and held.until <= time.now_ms()
+}
+
+// The moment `ms` from now; 0 for never.
+private fn until(ms: Int) -> Int {
+  ms <= 0 ? 0 : time.now_ms() + capped(ms)
+}
+
+// Tells the keeper when the process that computes for others ends.
+private fn mind[K: Key, V](who: Process, inbox: Channel[Ask[K, V]], flight: Int) {
+  let _ = who.wait()
+  inbox.send(Gone(flight))
+}
+
+// The keeper: owns the entries, and answers until the cache is closed.
+private fn keep[K: Key, V](inbox: Channel[Ask[K, V]], errands: Channel[Errand[K, V]], memo: Channel[Memo[K, V]], settings: Settings) {
+  if settings.memory != "" {
+    process.limit_memory(settings.memory)
+  }
+
+  // The askers settle times and weights before they ask.
+  var s = settings
+  s.ttl = 0
+  s.idle = 0
+  var k: Keeper[K, V] = Keeper(inbox: inbox, errands: errands, shelf: local_with(s), memo: memo)
+  k.begin()
+
+  var heard = 0
+  while true {
+    let ms = k.nap()
+    if ms == 0 {
+      match inbox.receive() {
+        some(ask) -> k.hear(ask)
+        none -> break
+      }
+    } else {
+      match inbox.receive_within(ms) {
+        Message(ask) -> {
+          k.hear(ask)
+          heard += 1
+          if heard % 64 == 0 or k.queued > 0 {
+            k.chores()
+          }
+        }
+        TimedOut -> k.chores()
+        Closed -> break
+      }
+    }
+  }
+  k.close()
+}
+
+// Starts the keeper again, empty, when a memory limit stopped it.
+private fn guard[K: Key, V](inbox: Channel[Ask[K, V]], errands: Channel[Errand[K, V]], settings: Settings, name: String) {
+  if name != "" and not process.register(process.current(), name) {
+    return // another process was faster
+  }
+  let memo: Channel[Memo[K, V]] = channel()
+  let _ = process.supervise_with([spawn keep(inbox, errands, memo, settings)], MOST, 1)
+}
+
+// Gives the entries that left to the program's function, one after the other.
+private fn follow[K: Key, V](left: Channel[Leaver[K, V]], tell: fn(K, V, Why)) {
+  for l in left {
+    tell(l.key, l.value, l.why)
+  }
+}
+
+private fn follow_again[K: Key, V](left: Channel[Leaver[K, V]], tell: fn(K, V, Why)) {
+  let _ = process.supervise_with([spawn follow(left, tell)], MOST, 1)
+}
+
+// ================================================================ Cache
+
+/*
+  A cache for all the processes of the program. Pass it around: a copy leads
+  to the same entries. Make it once, when the program starts: it lives until
+  `close`.
+*/
+type Cache[K: Key, V] {
+  settings: Settings
+  inbox: Channel[Ask[K, V]]
+  errands: Channel[Errand[K, V]]
+  weigh: (fn(K, V) -> Int)? = none
+  far: Far[V]? = none // where the entries are, when it isn't in memory
+
+  // ------------------------------------------------ asking
+
+  // The value of `key`, or none.
+  fn get(self, key: K) -> V? {
+    self.find(key).value
+  }
+
+  fn has(self, key: K) -> Bool {
+    match self.peek(key) {
+      some(_) -> true
+      none -> false
+    }
+  }
+
+  // The value, without counting it as a use: `key` leaves no later for it.
+  fn peek(self, key: K) -> V? {
+    match self.far {
+      some(f) -> self.far_find(f, key).value
+      none -> {
+        let answer: Channel[Got[V]] = channel()
+        self.inbox.send(Peek(key, answer))
+        self.heard(answer, Got()).value
+      }
+    }
+  }
+
+  // The values of all the keys that are there, in one question.
+  fn many(self, keys: List[K]) -> Map[K, V] {
+    match self.far {
+      some(f) -> self.far_many(f, keys)
+      none -> {
+        let answer: Channel[Map[K, V]] = channel()
+        self.inbox.send(Many(keys, answer))
+        self.heard(answer, {})
+      }
+    }
+  }
+
+  // The value of `key`, which is then forgotten. Only one process gets it.
+  fn pull(self, key: K) -> V? {
+    match self.far {
+      some(_) -> self.alone(key, fn() -> V? {
+        let value = self.get(key)
+        self.forget(key)
+        value
+      })
+      none -> {
+        let answer: Channel[Got[V]] = channel()
+        self.inbox.send(Take(key, answer))
+        self.heard(answer, Got()).value
+      }
+    }
+  }
+
+  // ------------------------------------------------ putting
+
+  // Keeps `value` for `ms` milliseconds. With 0 or less its time is already
+  // over: `key` is forgotten.
+  fn put(self, key: K, value: V, ms: Int) {
+    if ms <= 0 {
+      self.forget(key)
+    } else {
+      self.put_with(key, value, Keep(ttl: ms))
+    }
+  }
+
+  // Keeps `value` for the cache's own time (`Settings.ttl`).
+  fn set(self, key: K, value: V) {
+    self.put_with(key, value, Keep())
+  }
+
+  // Keeps `value` until its room is needed.
+  fn forever(self, key: K, value: V) {
+    self.put_with(key, value, Keep(ttl: FOREVER))
+  }
+
+  // Keeps `value` as `keep` says: times, weight, tags.
+  fn put_with(self, key: K, value: V, keep: Keep) {
+    let k = settled(self.settings, self.weigh, key, value, keep)
+    match self.far {
+      some(f) -> self.far_put(f, key, value, k)
+      none -> self.inbox.send(Put(key, value, k))
+    }
+  }
+
+  fn put_many(self, values: Map[K, V], ms: Int) {
+    for key in values.keys() {
+      match values[key] {
+        some(v) -> self.put(key, v, ms)
+        none -> {}
+      }
+    }
+  }
+
+  // Keeps `value` only when `key` isn't there. Of many processes that add the
+  // same key, one gets true.
+  fn add(self, key: K, value: V, ms: Int) -> Bool {
+    if ms <= 0 {
+      return false
+    }
+    let k = settled(self.settings, self.weigh, key, value, Keep(ttl: ms))
+    match self.far {
+      some(f) -> self.alone(key, fn() -> Bool {
+        f.store.add(self.name(key), f.write(value), k.ttl) catch e {
+          self.trouble(e)
+          false
+        }
+      })
+      none -> self.put_if(key, value, k, 0)
+    }
+  }
+
+  /*
+    Changes the value of `key`: `change` gets the value, or none, and gives
+    the new one, or none to forget it. Nobody else's change is lost: when the
+    value changed meanwhile, `change` is called again with the newer one.
+    The entry keeps the time it had. Gives what is there afterwards.
+  */
+  fn update(self, key: K, change: fn(V?) -> V?) -> V? {
+    match self.far {
+      some(_) -> return self.alone(key, fn() -> V? {
+        let new = change(self.get(key))
+        match new {
+          some(v) -> self.set(key, v)
+          none -> self.forget(key)
+        }
+        new
+      })
+      none -> {}
+    }
+
+    while true {
+      let answer: Channel[Got[V]] = channel()
+      self.inbox.send(Peek(key, answer))
+      let was = self.heard(answer, Got())
+
+      match change(was.value) {
+        some(v) -> {
+          if self.put_if(key, v, settled(self.settings, self.weigh, key, v, Keep()), was.version) {
+            return v
+          }
+        }
+        none -> {
+          if was.version == 0 or self.forget_these({key: was.version}) == 1 {
+            return none
+          }
+        }
+      }
+    }
+  }
+
+  // The time of `key` starts again: `ms` from now. False when it isn't there.
+  @ignorable
+  fn touch(self, key: K, ms: Int) -> Bool {
+    match self.far {
+      some(f) -> {
+        let there = self.far_find(f, key)
+        match there.value {
+          some(v) -> {
+            self.put(key, v, ms)
+            true
+          }
+          none -> false
+        }
+      }
+      none -> {
+        let answer: Channel[Bool] = channel()
+        self.inbox.send(Touch(key, ms, answer))
+        self.heard(answer, false)
+      }
+    }
+  }
+
+  // ------------------------------------------------ remembering
+
+  /*
+    The value of `key`, or what `make` computes, kept for `ms`. When many
+    processes ask for a missing key together, one computes and the others wait
+    for its value. When it fails, they all get the failure, and nothing is
+    kept. When its process crashes, the next one computes.
+  */
+  fn remember(self, key: K, ms: Int, make: fn() -> V!) -> V! {
+    self.remember_with(key, Keep(ttl: ms <= 0 ? 1 : ms), make)
+  }
+
+  fn remember_forever(self, key: K, make: fn() -> V!) -> V! {
+    self.remember_with(key, Keep(ttl: FOREVER), make)
+  }
+
+  /*
+    A value that's never waited for twice: for `fresh` ms it's given as it is.
+    After that, until `ms`, the old value is given at once, and a process
+    computes the new one behind. (Laravel's Cache::flexible.)
+  */
+  fn flexible(self, key: K, fresh: Int, ms: Int, make: fn() -> V!) -> V! {
+    self.remember_with(key, Keep(ttl: ms <= 0 ? 1 : ms, fresh: fresh), make)
+  }
+
+  fn remember_with(self, key: K, keep: Keep, make: fn() -> V!) -> V! {
+    let got = self.find(key)
+    match got.value {
+      some(v) -> {
+        if got.old {
+          spawn refresh(self, key, keep, make)
+        }
+        v
+      }
+      none -> match self.turn(key, false) {
+        Here(v) -> v
+        Broken(e) -> return e
+        Yours(flight) -> self.compute(key, flight, keep, make)
+        Busy -> make()
+      }
+    }
+  }
+
+  // ------------------------------------------------ forgetting
+
+  // Forgets `key`. False when it wasn't there.
+  @ignorable
+  fn forget(self, key: K) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.inbox.send(Forget(key, answer))
+    let there = self.heard(answer, false)
+
+    match self.far {
+      some(f) -> f.store.forget(self.name(key)) catch e {
+        self.trouble(e)
+        false
+      }
+      none -> there
+    }
+  }
+
+  // Forgets every entry in memory for which `test` is true, and gives how
+  // many. It runs here, on a copy of the entries.
+  @ignorable
+  fn forget_if(self, test: fn(K, V) -> Bool) -> Int {
+    var found: Map[K, Int] = {}
+    for e in self.entries() {
+      if test(e.key, e.value) {
+        found[e.key] = e.version
+      }
+    }
+    self.forget_these(found)
+  }
+
+  // Forgets every entry put with the tag `name`.
+  fn forget_tag(self, name: String) {
+    self.inbox.send(ForgetTag(name))
+    match self.far {
+      some(f) -> f.store.put(self.tag_name(name), "{math.random_int(1, MOST)}", 0) catch e {
+        self.trouble(e)
+      }
+      none -> {}
+    }
+  }
+
+  // Forgets everything.
+  fn flush(self) {
+    self.inbox.send(Flush)
+    match self.far {
+      some(f) -> f.store.flush() catch e {
+        self.trouble(e)
+      }
+      none -> {}
+    }
+  }
+
+  // ------------------------------------------------ tags and locks
+
+  // The same cache, whose entries get these tags: `prices.tags(["cafe"])`.
+  fn tags(self, names: List[String]) -> Tagged[K, V] {
+    Tagged(self, names)
+  }
+
+  // A lock with this name, for one process at a time. It opens by itself
+  // after `ms` (0: never), in case the process that has it can't.
+  fn lock(self, name: String, ms: Int) -> Lock[K, V] {
+    Lock(self, name, ms, math.random_int(1, MOST))
+  }
+
+  // ------------------------------------------------ what is in memory
+
+  fn len(self) -> Int {
+    self.stats().entries
+  }
+
+  // Every entry, the next to leave first.
+  fn entries(self) -> List[Entry[K, V]] {
+    let answer: Channel[List[Entry[K, V]]] = channel()
+    self.inbox.send(All(answer))
+    self.heard(answer, [])
+  }
+
+  fn keys(self) -> List[K] {
+    var out: List[K] = []
+    for e in self.entries() {
+      out.push(e.key)
+    }
+    out
+  }
+
+  // The key of the entry that would leave next, if one had to.
+  fn next_out(self) -> K? {
+    let answer: Channel[Got[K]] = channel()
+    self.inbox.send(Next(answer))
+    self.heard(answer, Got()).value
+  }
+
+  // The milliseconds `key` has left: -1 without an end, none when it isn't there.
+  fn expires_in(self, key: K) -> Int? {
+    let answer: Channel[Got[Int]] = channel()
+    self.inbox.send(Time(key, answer))
+    self.heard(answer, Got()).value
+  }
+
+  // Another size: at most `entries` and `weight` (0: no limit).
+  fn resize(self, entries: Int, weight: Int) {
+    self.inbox.send(Resize(entries, weight))
+  }
+
+  /*
+    `tell` is called for each entry that leaves, with why: `Expired`,
+    `Evicted`, `Replaced` or `Forgotten`. It runs in a process of its own, one
+    entry after the other, so it may take its time, and use the cache.
+  */
+  fn on_leave(self, tell: fn(K, V, Why)) {
+    let left: Channel[Leaver[K, V]] = channel()
+    spawn follow_again(left, tell)
+    self.errands.send(Listen(left))
+    self.inbox.send(Fetch)
+  }
+
+  fn stats(self) -> Stats {
+    let answer: Channel[Stats] = channel()
+    self.inbox.send(Report(answer))
+    self.heard(answer, Stats())
+  }
+
+  fn reset_stats(self) {
+    self.inbox.send(ResetStats)
+  }
+
+  // Ends the keeper and frees the entries. Using the cache after that stops
+  // the process that does.
+  fn close(self) {
+    self.inbox.close()
+  }
+
+  // ------------------------------------------------ inside
+
+  // The keeper's answer. When it takes longer than `Settings.wait`, `other`:
+  // a cache that doesn't answer is an empty one.
+  private fn heard[T](self, answer: Channel[T], other: T) -> T {
+    answer.receive_within(self.settings.wait).value() ?? other
+  }
+
+  private fn find(self, key: K) -> Got[V] {
+    match self.far {
+      some(f) -> {
+        if self.settings.near > 0 {
+          let near = self.ask(key)
+          match near.value {
+            some(_) -> return near
+            none -> {}
+          }
+        }
+
+        let got = self.far_find(f, key)
+        match got.value {
+          some(v) -> {
+            self.inbox.send(Note(Hit))
+            self.keep_near(key, v)
+          }
+          none -> self.inbox.send(Note(Miss))
+        }
+        got
+      }
+      none -> self.ask(key)
+    }
+  }
+
+  private fn ask(self, key: K) -> Got[V] {
+    let answer: Channel[Got[V]] = channel()
+    self.inbox.send(Find(key, answer))
+    self.heard(answer, Got())
+  }
+
+  private fn put_if(self, key: K, value: V, keep: Keep, version: Int) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.inbox.send(PutIf(key, value, keep, version, answer))
+    self.heard(answer, false)
+  }
+
+  private fn forget_these(self, entries: Map[K, Int]) -> Int {
+    let answer: Channel[Int] = channel()
+    self.inbox.send(ForgetIf(entries, answer))
+    self.heard(answer, 0)
+  }
+
+  // Whose turn it is to compute `key`.
+  fn turn(self, key: K, refresh: Bool) -> Turn[V] {
+    let patience = self.settings.patience
+    let start = time.now_ms()
+
+    while true {
+      let answer: Channel[Turn[V]] = channel()
+      self.errands.send(Lead(key, process.current(), refresh, answer))
+      self.inbox.send(Fetch)
+
+      let left = start + patience - time.now_ms()
+      let wait = patience > 0 and left < self.settings.wait ? left : self.settings.wait
+      match answer.receive_within(wait).value() {
+        some(t) -> return t
+        none -> {}
+      }
+
+      // Out of patience: this process computes for itself. Else it asks
+      // again, in case a memory limit stopped the keeper that heard it.
+      if patience > 0 and time.now_ms() - start >= patience {
+        return Yours(0)
+      }
+    }
+  }
+
+  // This process computes `key` for all who wait.
+  fn compute(self, key: K, flight: Int, keep: Keep, make: fn() -> V!) -> V! {
+    // Another process may have put it in the store since we looked.
+    match self.far {
+      some(f) -> {
+        let got = self.far_find(f, key)
+        match got.value {
+          some(v) -> if not got.old {
+            self.inbox.send(Finish(key, flight, v, Keep(), 0, false))
+            return v
+          }
+          none -> {}
+        }
+      }
+      none -> {}
+    }
+
+    let start = time.now_ms()
+    match make() {
+      ok(v) -> {
+        let ms = time.now_ms() - start
+        let k = settled(self.settings, self.weigh, key, v, keep)
+        match self.far {
+          some(f) -> {
+            let answer: Channel[Bool] = channel()
+            self.inbox.send(Current(flight, answer))
+            if self.heard(answer, true) {
+              self.far_put(f, key, v, k)
+            }
+            self.inbox.send(Finish(key, flight, v, k, ms, false))
+          }
+          none -> self.inbox.send(Finish(key, flight, v, k, ms, true))
+        }
+        v
+      }
+      err(e) -> {
+        self.inbox.send(Fail(flight, e, time.now_ms() - start))
+        return e
+      }
+    }
+  }
+
+  // Runs `work` while no other process of this program does it for `key`.
+  private fn alone[T](self, key: K, work: fn() -> T) -> T {
+    let lock = self.lock("cache.key.{key}", self.settings.wait)
+    let _ = lock.wait(self.settings.wait)
+    let out = work()
+    lock.release()
+    out
+  }
+
+  // ------------------------------------------------ entries in a store
+
+  private fn name(self, key: K) -> String {
+    "{self.settings.prefix}{key}"
+  }
+
+  private fn tag_name(self, tag: String) -> String {
+    "{self.settings.prefix}#tag:{tag}"
+  }
+
+  // An entry read from the store may also stay in memory for a while.
+  private fn keep_near(self, key: K, value: V) {
+    if self.settings.near > 0 {
+      self.inbox.send(Put(key, value, settled(self.settings, self.weigh, key, value, Keep(ttl: self.settings.near))))
+    }
+  }
+
+  private fn far_find(self, f: Far[V], key: K) -> Got[V] {
+    let text = f.store.get(self.name(key)) catch e {
+      self.trouble(e)
+      return Got()
+    }
+    match text {
+      some(t) -> self.far_read(f, t)
+      none -> Got()
+    }
+  }
+
+  private fn far_read(self, f: Far[V], text: String) -> Got[V] {
+    let label = label_of(text)
+    for tag in label.tags.keys() {
+      let now = f.store.get(self.tag_name(tag)) catch e {
+        self.trouble(e)
+        return Got()
+      }
+      if (now ?? "") != (label.tags[tag] ?? "") {
+        return Got() // the tag was forgotten since
+      }
+    }
+    Got(f.read(text.slice(label.len, text.len())), label.old_from > 0 and label.old_from <= unix_ms())
+  }
+
+  private fn far_many(self, f: Far[V], keys: List[K]) -> Map[K, V] {
+    var names: List[String] = []
+    for key in keys {
+      names.push(self.name(key))
+    }
+    let texts = f.store.many(names) catch e {
+      self.trouble(e)
+      return {}
+    }
+
+    var out: Map[K, V] = {}
+    for key in keys {
+      match texts[self.name(key)] {
+        some(t) -> match self.far_read(f, t).value {
+          some(v) -> out[key] = v
+          none -> {}
+        }
+        none -> {}
+      }
+      self.inbox.send(Note(out.has(key) ? Hit : Miss))
+    }
+    out
+  }
+
+  private fn far_put(self, f: Far[V], key: K, value: V, keep: Keep) {
+    self.far_write(f, key, value, keep) catch e {
+      self.trouble(e)
+    }
+
+    // What this program had in memory, or computes now, is from before.
+    let answer: Channel[Bool] = channel()
+    self.inbox.send(Forget(key, answer))
+    self.keep_near(key, value)
+  }
+
+  fn far_add(self, f: Far[V], key: K, by: Int) -> Int {
+    self.alone(key, fn() -> Int {
+      let n = f.store.increment(self.name(key), by, self.settings.ttl) catch e {
+        self.trouble(e)
+        by
+      }
+      let answer: Channel[Bool] = channel()
+      self.inbox.send(Forget(key, answer))
+      n
+    })
+  }
+
+  private fn far_write(self, f: Far[V], key: K, value: V, keep: Keep) -> ! {
+    var label = Label(old_from: keep.fresh > 0 ? unix_ms() + keep.fresh : 0)
+    for tag in keep.tags {
+      label.tags[tag] = f.store.get(self.tag_name(tag)) ?? ""
+    }
+    f.store.put(self.name(key), labelled(label, f.write(value)), keep.ttl)
+  }
+
+  // Tells the program about a failure that no caller sees.
+  fn trouble(self, e: Error) {
+    match self.settings.failed {
+      some(f) -> f(e)
+      none -> {}
+    }
+  }
+}
+
+// Computes an old value again, unless another process does.
+private fn refresh[K: Key, V](c: Cache[K, V], key: K, keep: Keep, make: fn() -> V!) {
+  match c.turn(key, true) {
+    Yours(flight) -> {
+      let _ = c.compute(key, flight, keep, make) catch e {
+        c.trouble(e)
+        return
+      }
+    }
+    _ -> {}
+  }
+}
+
+// A cache of at most `entries` entries (0: no limit), in this program's memory.
+fn new[K: Key, V](entries: Int) -> Cache[K, V] {
+  with(Settings(entries: entries))
+}
+
+fn with[K: Key, V](settings: Settings) -> Cache[K, V] {
+  start(settings, none, none)
+}
+
+/*
+  A cache with a limit on what its entries weigh together, `Settings.weight`.
+  `weigh` says how much one weighs: bytes, cents, whatever is scarce.
+
+    let photos = cache.weighing(cache.Settings(weight: 50_000_000), fn(name: String, photo: Bytes) => photo.len())
+*/
+fn weighing[K: Key, V](settings: Settings, weigh: fn(K, V) -> Int) -> Cache[K, V] {
+  start(settings, weigh, none)
+}
+
+/*
+  The cache with this name, from anywhere in the program, without passing it
+  around. The first call starts it; the settings of the others don't count.
+*/
+fn named[K: Key, V](name: String, settings: Settings) -> Cache[K, V] {
+  let c: Cache[K, V] = Cache(clean(settings), channel_named("cache.{name}"), channel_named("cache.{name}.errands"))
+  match process.named("cache.{name}") {
+    some(_) -> {}
+    none -> spawn guard(c.inbox, c.errands, c.settings, "cache.{name}")
+  }
+  c
+}
+
+private fn start[K: Key, V](settings: Settings, weigh: (fn(K, V) -> Int)?, far: Far[V]?) -> Cache[K, V] {
+  let s = clean(settings)
+  let inbox: Channel[Ask[K, V]] = channel(s.inbox)
+  let errands: Channel[Errand[K, V]] = channel()
+  spawn guard(inbox, errands, s, "")
+  Cache(s, inbox, errands, weigh, far)
+}
+
+// Settings that make no sense become the nearest that do.
+private fn clean(settings: Settings) -> Settings {
+  var s = settings
+  s.entries = s.entries < 0 ? 0 : s.entries
+  s.weight = capped(s.weight)
+  s.ttl = capped(s.ttl)
+  s.idle = capped(s.idle)
+  s.window = percent(s.window)
+  s.shielded = percent(s.shielded)
+  s.sample = s.sample < 1 ? 1 : capped(s.sample)
+  s.sweep = s.sweep < 1 ? 1 : capped(s.sweep)
+  s.inbox = s.inbox < 1 ? 1 : s.inbox
+  s.wait = s.wait < 1 ? 1 : capped(s.wait)
+  s.patience = capped(s.patience)
+  s.near = capped(s.near)
+  s
+}
+
+// ================================================================ Tagged
+
+/*
+  A cache whose entries get tags, to forget them together:
+
+    let cafe = prices.tags(["cafe"])
+    cafe.put("latte", 525, 60_000)
+    cafe.flush()                     // every entry with the tag "cafe"
+
+  An entry is found with or without its tags: `prices.get("latte")`.
+*/
+type Tagged[K: Key, V] {
+  cache: Cache[K, V]
+  names: List[String]
+
+  fn get(self, key: K) -> V? {
+    self.cache.get(key)
+  }
+
+  fn put(self, key: K, value: V, ms: Int) {
+    if ms <= 0 {
+      self.cache.forget(key)
+    } else {
+      self.cache.put_with(key, value, Keep(ttl: ms, tags: self.names))
+    }
+  }
+
+  fn set(self, key: K, value: V) {
+    self.cache.put_with(key, value, Keep(tags: self.names))
+  }
+
+  fn forever(self, key: K, value: V) {
+    self.cache.put_with(key, value, Keep(ttl: FOREVER, tags: self.names))
+  }
+
+  fn remember(self, key: K, ms: Int, make: fn() -> V!) -> V! {
+    self.cache.remember_with(key, Keep(ttl: ms <= 0 ? 1 : ms, tags: self.names), make)
+  }
+
+  // Forgets the entries that have one of the tags.
+  fn flush(self) {
+    for name in self.names {
+      self.cache.forget_tag(name)
+    }
+  }
+}
+
+// ================================================================ Lock
+
+/*
+  One process at a time, for work that must not be done twice:
+
+    let lock = prices.lock("report", 10_000)
+    if lock.get() {
+      write_report()
+      lock.release()
+    }
+
+  Each `prices.lock(...)` is another owner, and only the owner releases it.
+  A `Lock` can be given to another process, which then releases it.
+*/
+type Lock[K: Key, V] {
+  cache: Cache[K, V]
+  name: String
+  ms: Int
+  owner: Int
+
+  // True when the lock was free: it's now ours, for `ms`.
+  fn get(self) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.cache.inbox.send(Grab(self.name, self.owner, self.ms, false, answer))
+    answer.receive_within(self.cache.settings.wait).value() ?? false
+  }
+
+  // Waits at most `ms` for the lock. Who waits first gets it first.
+  fn wait(self, ms: Int) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.cache.inbox.send(Grab(self.name, self.owner, self.ms, true, answer))
+    match answer.receive_within(ms).value() {
+      some(ours) -> ours
+      none -> {
+        self.release() // no longer in the line, nor its owner if it came just now
+        false
+      }
+    }
+  }
+
+  // The lock's time starts again: `ms` from now. False when it isn't ours any more.
+  @ignorable
+  fn renew(self, ms: Int) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.cache.inbox.send(Renew(self.name, self.owner, ms, answer))
+    answer.receive_within(self.cache.settings.wait).value() ?? false
+  }
+
+  // False when it wasn't ours, or not any more.
+  @ignorable
+  fn release(self) -> Bool {
+    self.release_of(self.owner)
+  }
+
+  // Opens the lock, whoever has it.
+  @ignorable
+  fn force_release(self) -> Bool {
+    self.release_of(0)
+  }
+
+  // Waits at most `ms`, does `work`, and releases the lock, also when `work`
+  // fails. `Unavailable` when the lock didn't come in time.
+  fn run[T](self, ms: Int, work: fn() -> T!) -> T! {
+    if not self.wait(ms) {
+      return Unavailable("the lock {self.name} is taken")
+    }
+    let out: T! = work()
+    self.release()
+    out
+  }
+
+  private fn release_of(self, owner: Int) -> Bool {
+    let answer: Channel[Bool] = channel()
+    self.cache.inbox.send(Release(self.name, owner, answer))
+    answer.receive_within(self.cache.settings.wait).value() ?? false
+  }
+}
+
+// ================================================================ numbers
+
+// Adds `by` to the number at `key`, and gives the new one. A missing one
+// starts at 0. However many processes count together, none is lost.
+@ignorable
+fn increment[K: Key](c: Cache[K, Int], key: K, by: Int) -> Int {
+  match c.far {
+    some(f) -> c.far_add(f, key, by)
+    none -> {
+      let answer: Channel[Got[Int]] = channel()
+      c.errands.send(Change(key, 0, settled(c.settings, c.weigh, key, by, Keep()), fn(n) => sum(n, by), answer))
+      c.inbox.send(Fetch)
+      (answer.receive_within(c.settings.wait).value() ?? Got()).value ?? by
+    }
+  }
+}
+
+@ignorable
+fn decrement[K: Key](c: Cache[K, Int], key: K, by: Int) -> Int {
+  increment(c, key, 0 - by)
+}
+
+// a + b, or the largest or the smallest Int when it doesn't fit.
+private fn sum(a: Int, b: Int) -> Int {
+  let s = a +% b
+  if a > 0 and b > 0 and s < 0 {
+    return 9223372036854775807
+  }
+  if a < 0 and b < 0 and s >= 0 {
+    return -9223372036854775807 - 1
+  }
+  s
+}
+
+// ================================================================ Store
+
+/*
+  Another place for the entries: Redis, a file, a database. Four functions
+  are enough; the others are there already, and can be written better when the
+  place knows how. Keys and values are text: the cache turns values into JSON.
+
+    type Files implements cache.Store { ... }
+    let prices: cache.Cache[String, Int] = cache.on(Files("cache"))
+
+  A failure never reaches who asks the cache: it counts as a missing entry,
+  and `Settings.failed` is told.
+*/
+interface Store {
+  // The text of `key`, or none.
+  fn get(self, key: String) -> String?!
+
+  // Keeps `text` for `ms` milliseconds; 0: without an end.
+  fn put(self, key: String, text: String, ms: Int) -> !
+
+  // False when it wasn't there.
+  fn forget(self, key: String) -> Bool!
+
+  fn flush(self) -> !
+
+  // Keeps `text` only when `key` isn't there. Write your own when several
+  // programs share the place, and it can do this in one step.
+  fn add(self, key: String, text: String, ms: Int) -> Bool! {
+    let there = self.get(key)
+    match there {
+      some(_) -> false
+      none -> {
+        self.put(key, text, ms)
+        true
+      }
+    }
+  }
+
+  // Adds `by` to a number, and gives the new one. The same goes for this one.
+  fn increment(self, key: String, by: Int, ms: Int) -> Int! {
+    let was = self.get(key)
+    let n = sum((was ?? "0").to_int() ?? 0, by)
+    self.put(key, "{n}", ms)
+    n
+  }
+
+  // The texts of all the keys that are there.
+  fn many(self, keys: List[String]) -> Map[String, String]! {
+    var out: Map[String, String] = {}
+    for key in keys {
+      let there = self.get(key)
+      match there {
+        some(text) -> out[key] = text
+        none -> {}
+      }
+    }
+    out
+  }
+}
+
+type Far[V] {
+  store: Store
+  write: fn(V) -> String
+  read: fn(String) -> V?
+}
+
+// A cache whose entries are in `store`, as JSON.
+fn on[K: Key, V](store: Store) -> Cache[K, V] {
+  on_with(store, Settings())
+}
+
+fn on_with[K: Key, V](store: Store, settings: Settings) -> Cache[K, V] {
+  on_using(store, settings, to_json, from_json)
+}
+
+// The same with a text of your own: for `Bytes`, which JSON doesn't have, or
+// to compress or encrypt.
+fn on_using[K: Key, V](store: Store, settings: Settings, write: fn(V) -> String, read: fn(String) -> V?) -> Cache[K, V] {
+  start(settings, none, Far(store, write, read))
+}
+
+private fn to_json[V](value: V) -> String {
+  json.encode(value)
+}
+
+private fn from_json[V](text: String) -> V? {
+  json.decode(text)
+}
+
+/*
+  What the store has to know about an entry besides its value: when it's old,
+  and its tags, each with the number the tag had then. (To forget a tag is to
+  give it another number.) It's written before the value, `~38~` and JSON of
+  38 bytes. An entry without them is the value alone, so that a store can add
+  to a number.
+*/
+type Label {
+  old_from: Int = 0 // Unix ms: other programs read it too
+  tags: Map[String, String] = {}
+  len: Int = 0      // of the label, in the text
+}
+
+private fn labelled(label: Label, value: String) -> String {
+  if label.old_from == 0 and label.tags.len() == 0 and not value.starts_with("~") {
+    return value
+  }
+  let text = json.encode(label)
+  "~{text.len()}~{text}{value}"
+}
+
+private fn label_of(text: String) -> Label {
+  if not text.starts_with("~") {
+    return Label()
+  }
+  let rest = text.slice(1, text.len())
+  let end = rest.find("~") ?? 0
+  let size = rest.slice(0, end).to_int() ?? 0
+  let start = end + 2
+  if size < 1 or size > text.len() - start {
+    return Label()
+  }
+  let label: Label = json.decode(text.slice(start, start + size)) ?? Label()
+  Label(label.old_from, label.tags, start + size)
+}
+
+private fn unix_ms() -> Int {
+  time.now().ns / 1_000_000
+}
