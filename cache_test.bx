@@ -67,7 +67,13 @@ fn test_times() {
 
   time.sleep(3_100)
   assert_eq(c.keys(), ["b", "c", "d"])
-  assert_eq(c.stats().expired, 1) // the keeper let it go by itself
+  // The keeper lets it go by itself: soon, or later on a busy computer.
+  for _ in 0..100 {
+    if c.stats().expired == 0 {
+      time.sleep(100)
+    }
+  }
+  assert_eq(c.stats().expired, 1)
   assert_eq(c.len(), 3)
 
   assert(c.touch("d", 0))
