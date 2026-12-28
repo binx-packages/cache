@@ -18,7 +18,7 @@ prices.flush()
 - **Never too big.** At most so many entries, or so much weight. The least recently used leaves first, or the least often used, or the oldest.
 - **Time to live, time to idle**, for the whole cache or for one entry. An old value can be given while a new one is computed.
 - **Tags, counters, locks, statistics**, and a function that's told what left and why.
-- **Two kinds.** `Cache` is shared by all processes. `Local` belongs to one process, and is more than 10 times faster.
+- **Two kinds.** `Cache` is shared by all processes. `Local` belongs to one process.
 - **Other places.** The same code can keep its entries in Redis, in files or in a database.
 
 Times are in milliseconds everywhere: `60_000` is a minute.
@@ -28,6 +28,8 @@ Times are in milliseconds everywhere: `60_000` is a minute.
 ```sh
 binx add github.com/binx-packages/cache
 ```
+
+It needs a BinX whose `shared.Table` has `find` and `write`.
 
 ## Contents
 
@@ -62,7 +64,7 @@ Make it once, when the program starts, and pass it around. A copy leads to the s
 | `cache.on(store)`, `cache.on_with`, `cache.on_using` | Whose entries are [somewhere else](#another-place-for-the-entries) |
 | `cache.local(entries)`, `cache.local_with(settings)` | [For one process](#local-a-cache-for-one-process) |
 
-Write the type where you keep it: `let prices: cache.Cache[String, Int] = ...`. A key is anything a `Map` takes as a key. A value is anything at all.
+Write the type where you keep it: `let prices: cache.Cache[String, Int] = ...`. A key is anything a `Map` takes as a key. A value is anything but a connection or an open file: those belong to one process.
 
 `close()` ends a cache and frees its entries. A process that uses it after that is stopped.
 
@@ -80,7 +82,7 @@ Give one name one type of key and value.
 | `get(key) -> V?` | The value, or `none` |
 | `has(key) -> Bool` | Whether it's there |
 | `peek(key) -> V?` | As `get`, but it doesn't count as a use: the entry leaves no later for it |
-| `many(keys) -> Map[K, V]` | The values that are there, in one question |
+| `many(keys) -> Map[K, V]` | The values that are there |
 | `pull(key) -> V?` | The value, and forgets it. Only one process gets it |
 | `put(key, value, ms)` | Keeps it for `ms`. With `0` or less the key is forgotten, as in Laravel |
 | `set(key, value)` | Keeps it for the cache's own time (`Settings.ttl`) |
@@ -88,11 +90,11 @@ Give one name one type of key and value.
 | `put_many(values, ms)` | A `Map` of them |
 | `put_with(key, value, keep)` | With [its own times, weight and tags](#what-one-entry-can-say) |
 | `add(key, value, ms) -> Bool` | Only when the key isn't there. Of many processes, one gets `true` |
-| `touch(key, ms) -> Bool` | Its time starts again, `ms` from now |
+| `touch(key, ms) -> Bool` | Its time starts again, `ms` from now. Its time to idle is then the cache's own (`Settings.idle`) |
 | `forget(key) -> Bool` | `false` when it wasn't there |
 | `forget_if(test) -> Int` | Every entry for which `test(key, value)` is true; gives how many |
 | `flush()` | Forgets everything |
-| `len()`, `keys()`, `entries()` | What is in memory. An entry has `key`, `value` and `version` |
+| `len()`, `keys()`, `entries()` | What is in memory, as far as the keeper has heard: all that the asking process wrote, and nearly all of the others'. An entry has `key`, `value` and `version` |
 | `next_out() -> K?` | The key that would leave next |
 | `expires_in(key) -> Int?` | The milliseconds it has left; `-1` without an end; `none` when it isn't there |
 | `resize(entries, weight)` | Other limits, while it runs |
@@ -103,7 +105,7 @@ prices.many(["latte", "tea"])                      // {"latte": 525}
 prices.forget_if(fn(item, cents) => cents > 550)   // 1
 ```
 
-What one process wrote, it reads back: its questions are answered in the order it asked them.
+What one process wrote, it reads back, and what it forgot is gone when `forget` returns. When a write makes the cache too full, another entry leaves a moment later.
 
 ## Remembering
 
@@ -242,19 +244,22 @@ Who leaves when the cache is full:
 
 | `Settings.policy` | Who leaves | Good for |
 |---|---|---|
-| `cache.Lru` | The entry not asked for since the longest | Most programs, and the fastest |
+| `cache.Lru` | An entry not asked for since long ([nearly the longest](#who-leaves-nearly-in-order)) | Most programs, and the fastest |
 | `cache.Lfu` | The entry asked for the least | Some keys are popular and the rest is asked for once |
 | `cache.Fifo` | The entry that came first | When a hit must change nothing |
 
 `Lfu` is W-TinyLFU, as in moka and Caffeine: a small window for newcomers, a sketch that counts how often each key was asked for, and a newcomer gets a place only when it's more popular than the entry that would leave for it. All counts are halved from time to time, so old fame fades. `Settings.window`, `shielded` and `sample` tune it.
 
-How often each has the answer, with 1,000 places and a million questions ([`bench/ratio.bx`](bench/ratio.bx)):
+How often each has the answer, with 1,000 places and a million questions ([`bench/ratio.bx`](bench/ratio.bx)). `Local` keeps the exact order, `Cache` nearly:
 
 | | Some keys are popular | The same, and a long list read once | What is popular changes | A loop over 1,500 keys |
 |---|---|---|---|---|
-| `cache.Lru` | 19.2% | 11.0% | 18.7% | 0.0% |
-| `cache.Lfu` | 29.0% | 19.1% | 23.4% | 54% to 58% |
-| `cache.Fifo` | 17.3% | 10.4% | 17.0% | 0.0% |
+| `Local`, `cache.Lru` | 19.2% | 11.0% | 18.7% | 0.0% |
+| `Local`, `cache.Lfu` | 29.0% | 19.0% | 23.4% | 53% to 58% |
+| `Local`, `cache.Fifo` | 17.3% | 10.4% | 17.0% | 0.0% |
+| `Cache`, `cache.Lru` | 20.0% | 11.5% | 19.4% | 0.0% |
+| `Cache`, `cache.Lfu` | 29.4% | 19.3% | 23.0% | 65% |
+| `Cache`, `cache.Fifo` | 17.4% | 10.4% | 17.1% | 0.0% |
 | moka | 26.5% | 16.2% | 23.6% | 66.5% |
 | ristretto | 24.3% | 13.8% | 22.0% | 59.0% |
 | golang-lru 2Q | 27.6% | 18.4% | 24.6% | 44.3% |
@@ -307,7 +312,7 @@ print("{s.hits} hits, {s.misses} misses: {s.hit_ratio()}")
 
 ## Local: a cache for one process
 
-A `Cache` answers through a message. When one process needs the values and nobody else, a `Local` is a plain value without messages:
+When one process needs the values and nobody else, a `Local` is a plain value, without a keeper and without messages:
 
 ```binx
 var seen: cache.Local[String, Int] = cache.local(1_000)
@@ -428,10 +433,11 @@ fn main() -> ! {
 | `sample` | `10` | Lfu: counts per entry before all are halved |
 | `sweep` | `1_000` | Looks for expired entries this often |
 | `patience` | `0` | `remember` waits so long for another's computation, then computes for itself. `0`: no limit |
-| `wait` | `5_000` | No answer from the cache for so long: as if the entry was missing |
-| `inbox` | `1_000` | Questions that may wait for the cache. When it's full, who asks waits |
-| `urgent` | `false` | The cache's process goes before others. For a program whose processors are all busy. It made the cache slower in our measurements when many ask at once |
-| `memory` | `""` | A memory limit for the cache's process, like `"512 MB"`. When it's reached, the cache starts again, empty |
+| `wait` | `5_000` | No answer from the keeper for so long: it goes on without |
+| `inbox` | `0` | So many writes may go before the keeper has heard of them; who writes more waits. The cache may hold so many entries more than its limit, for a moment. `0`: a hundredth of `entries`, from 1 to 1,000 |
+| `chances` | `100` | When room is needed, so many entries that were read may be passed over before one leaves |
+| `urgent` | `false` | The keeper goes before other processes. For a program whose processors are all busy |
+| `memory` | `""` | At most so much memory for keys and values, like `"512 MB"` (`KB`, `MB` or `GB`). Entries leave until it fits |
 | `near` | `0` | With a store: entries also stay in memory for so long |
 | `prefix` | `""` | With a store: written before every key |
 | `failed` | `none` | Told when the store fails, or a computation behind |
@@ -440,35 +446,41 @@ A setting that makes no sense becomes the nearest that does.
 
 ## How it works, and what a question costs
 
-BinX processes share no memory. So one process, the keeper, owns the entries, and the others ask it. A question is a message there and a message back. That costs more than a lock around shared memory in Go or Rust:
+The values are in a [`shared.Table`](https://binx-lang.org/docs/stdlib.html), which every process reads without a message. `get`, `has`, `peek` and `many` look there and ask nobody.
+
+One process, the keeper, does the rest: it knows what each entry weighs, its tags, and when to look whether its time is over, and it decides who leaves. A process that writes puts the value in the table itself, then tells the keeper. `forget`, `pull`, `flush` and `forget_tag` are done by the keeper, and wait for it.
+
+Each write of a key has a number that never comes back. When two processes write one key at once, their messages may reach the keeper in the other order. So the keeper looks which number the table has, and never takes out a value that's newer than the one it knows. When a process is stopped after it wrote and before it told, the keeper notices that the counts don't fit, looks for the entry it doesn't know, and takes it out.
+
+### Who leaves: nearly in order
+
+Nobody tells the keeper about a read. When room is needed, it asks the table whether the entry whose turn it is was read since the last time. If so, that entry goes to the end of the line and the next one is looked at (`Lru`), or its reads are counted first (`Lfu`). So an entry that's in use stays, but two that were both read since are not told apart by which came last. The [table above](#policies) shows what that changes. `Local` keeps the exact order.
+
+### What it costs
 
 Nanoseconds for one operation, less is better. The caches have 10,000 places, and are full. "A value comes" means that another one leaves for it.
 
 | Shared by all processes | `Cache` | golang-lru | ristretto (Go) | moka (Rust) |
 |---|---|---|---|---|
-| A hit, `Int` | 507 | 24 | 42 | 84 |
-| A hit, 8 processes at once | 412 | 156 | 16 | 86 |
-| A hit, 100 keys per question (`many`) | 50 | | | |
-| A value comes, `Int` | 255 | 118 | 80 | 437 |
-| `remember`, nothing there | 2,159 | 288 with singleflight | | 970 |
+| A hit, `Int` | 40 | 25 | 43 | 88 |
+| A hit, 8 processes at once | 25 | 158 | 19 | 73 |
+| A hit, with `many`, 100 keys | 38 | | | |
+| A value comes, `Int` | 502 | 117 | 82 | 435 |
+| `remember`, nothing there | 2,616 | 291 with singleflight | | 987 |
 
 | For one process | `Local` | `Local`, times | `Local`, Lfu | simplelru (Go) | golang-lru | golang-lru expirable, times | lru (Rust) |
 |---|---|---|---|---|---|---|---|
-| A hit, `Int` | 33 | 93 | 130 | 16 | 24 | 53 | 6 |
-| A hit, `String` | 41 | 113 | 145 | | 34 | | 14 |
-| A value comes, `Int` | 178 | 226 | 412 | 111 | 118 | | 30 |
-| A value comes, `String` | 227 | 274 | 390 | | 149 | | 66 |
+| A hit, `Int` | 33 | 103 | 133 | 16 | 25 | 54 | 6 |
+| A hit, `String` | 42 | 112 | 146 | | 34 | | 14 |
+| A value comes, `Int` | 166 | 205 | 355 | 110 | 117 | | 30 |
+| A value comes, `String` | 206 | 256 | 322 | | 149 | | 66 |
 
-Measured on an Apple M1 with 8 cores, BinX 0.1.0, Go 1.26, golang-lru 2.0.7, ristretto 2.4.2, lru 0.12 and moka 0.12: three runs, taking turns, the best of each, with a load average below 4. `binx build --unchecked` changes nothing that can be measured (507 and 512, 33 and 33). With 8 at once it's the time of all divided by all the questions. ristretto's put is only noted: it may drop a value when it's busy.
+Measured on an Apple M1 with 8 cores, Go 1.26, golang-lru 2.0.7, ristretto 2.4.2, lru 0.12 and moka 0.12: three runs, taking turns, the best of each, with a load average of 4 or less. `binx build --unchecked` changes nothing that can be measured (40 and 40, 33 and 33). With 8 at once it's the time of all divided by all the questions. ristretto's put is only noted: it may drop a value when it's busy.
 
-- **A shared hit takes about 0.5 µs here, 0.08 µs in moka and 0.02 µs in golang-lru.** What a cache mostly saves is a question to a database or to another computer, which takes far longer than any of these. For a value you read a million times per second it isn't: keep it in a `Local`, or ask for a hundred keys at once with `many`.
-- **`Local` is close to golang-lru when it reads**, and slower when it writes. The `lru` crate is faster than both.
-- **More processors don't help a shared cache.** The keeper is one process, so it answers about 2 million questions per second, however many ask. ristretto answers more than 50 million with 8 at once.
-
-We measured the alternatives before choosing one keeper:
-
-- Entries divided over 2, 4 or 8 keepers: no faster, with 1, 8 or 64 processes asking (270 to 350 ns for the bare message). The time goes into waking the process that waits for the answer, not into the keeper's work.
-- Entries in a channel, that each process takes out, reads and puts back: 4 to 5 times faster (50 to 80 ns, with 64 channels). But a process that's stopped while it holds them takes them along, and everybody else waits for ever. A cache must survive the processes that use it.
+- **A shared hit takes 40 ns**, between golang-lru and moka. With 8 processes at once only ristretto is faster: readers don't wait for the keeper, nor for each other unless their keys are in the same of 64 parts.
+- **Writing is the slow part.** A value that comes and pushes another one out takes 0.5 µs: it's written in the table, the keeper is told, it asks who was read, and takes one out. golang-lru needs a quarter of that. moka takes about as long.
+- **`remember` with nothing there takes 2.6 µs** plus the computation: two questions to the keeper, each with an answer. When the value is there, it's a hit.
+- **For one process, `Local` reads a little faster than `Cache`, and writes three times faster.** The `lru` crate is faster than both.
 
 `bench/run.sh` repeats all of this.
 
@@ -512,6 +524,8 @@ If you come from there:
 
 - **A `remember` inside itself waits for ever.** When the function of `remember("a", ...)` asks the same cache to remember `"a"`, it waits for its own answer. `Settings.patience` ends such a wait.
 - **No 2Q and no ARC**, which golang-lru has. `Lfu` is made for the same problem, a long list read once that pushes out what is popular. In the four tests above it had more hits than 2Q in three, and more than ARC in two; ARC was better where popularity moves (25.9% to 23.4%).
+- **A little over its limit, for a moment.** Writers may be `Settings.inbox` entries ahead of the keeper. With 10,000 places we saw 10,124 at most, with 8 processes writing as fast as they can.
+- **The order of who leaves is nearly exact** in a `Cache`, exact in a `Local`: [how it works](#who-leaves-nearly-in-order).
 - **`forget_if` looks at the entries that are there now.** moka's `invalidate_entries_if` returns at once and works behind. Ours copies all entries to the process that asks, so it's slow for a very large cache. Tags are faster.
 - **No `demote`** (`lru`): an entry can't be sent to the front of those that leave. `forget` it.
 - **No reference to a value inside the cache** (`lru`'s `get_mut`, `iter_mut`): BinX has none. `update` changes a value.
@@ -519,14 +533,15 @@ If you come from there:
 - **No histogram of how long entries lived** (ristretto). `on_leave` tells you about each one.
 - **No channel that gives the answer later** (singleflight's `DoChan`): start a process that calls `remember`.
 - **One program.** groupcache divides its entries over many computers. This package doesn't: use a store that all of them reach.
-- **Memory.** `entries` and `weight` count what you say, not bytes. The lists and maps around an entry take more. `Settings.memory` is a real limit in bytes, but the cache loses everything when it's reached, its locks too.
+- **Memory.** `entries` and `weight` count what you say, not bytes. `Settings.memory` counts the keys and values with what the table needs around them, not the keeper's own lists.
 
 ## Tests
 
-`./test.sh` runs 95 tests, and every line of the package must run. Among them:
+`./test.sh` runs 124 tests, and every line of the package must run. Among them:
 
 - A `Local` and golang-lru get the same million random questions, and must give the same answers, entry by entry: what is found, what leaves, and in which order. ([`tests/golden_test.bx`](tests/golden_test.bx))
 - Random operations with every policy, with times, weights and tags, and a check of every list inside the cache.
+- Processes that write, forget, pull and flush the same keys at once, whose messages come in another order, or never, because the process was stopped. ([`tests/table_test.bx`](tests/table_test.bx))
 - 100 processes that ask together for one value; computations that fail, crash, are stopped, take very long, or are forgotten meanwhile.
 
 `binx test --seeds 200` runs the processes in 200 other orders, with a clock that doesn't make anyone wait. `binx test --sanitize owner` checks that no process touches a value of another.
