@@ -12,9 +12,9 @@
     prices.flush()
 
   The values are in a shared.Table, which every process reads and writes
-  without a message. One process, the keeper, decides who leaves, frees what is
-  over, and lets one process at a time compute a value. `Cache` is the handle:
-  pass it around, copies all lead to the same entries.
+  without a message. One process, the keeper, frees what is over, and knows the
+  tags, the locks, and who waits for a value that another process computes.
+  `Cache` is the handle: pass it around, copies all lead to the same entries.
 
   `Local` is the same cache for one process alone: a plain value, with no
   message between the question and the answer.
@@ -22,7 +22,7 @@
   In this file:
     settings     how a cache behaves, how an entry is kept
     Local        the entries: policies, times, weights, tags
-    the keeper   the process that decides who leaves; computations and locks
+    the keeper   the process behind a Cache; computations and locks
     Cache        what programs call
     Tagged       entries put under a tag
     Lock         one process at a time
@@ -75,6 +75,7 @@ type Settings {
   inbox: Int = 0        // so many writes may go before the keeper hears of them; 0: a hundredth of `entries`
   wait: Int = 5_000     // no answer from the keeper for so long: it goes on without
   patience: Int = 0     // waits so long for another's computation; 0: no limit
+  longest: Int = 3_600_000 // after so long, a second process may compute the same value
   urgent: Bool = false  // the keeper goes before other processes (process.High)
   memory: String = ""   // at most so much memory for keys and values ("512 MB"); "": no limit
   near: Int = 0         // with a store: entries stay in memory for so long; 0: never
@@ -1234,19 +1235,33 @@ private fn percent(n: Int) -> Int {
 // ================================================================ the keeper
 
 /*
-  The values are in the table, and only there. Who asks reads it. Who puts
-  writes it, and then tells the keeper: the key, and which version it wrote.
-  Whatever takes an entry out (forget, a tag, a full cache) is done by the
-  keeper, and who asked for it waits for the answer.
+  The values are in the table, and only there. Who asks reads it, who puts
+  writes it. What else happens depends on who decides which entry leaves.
+
+  Most caches are light: Lru or Fifo, with a limit on the number of entries or
+  none. The table itself keeps to that limit, and a put is a write in the
+  table, nothing more. The keeper hears only that there is something to look
+  at (`Look`): entries with a time, which it frees, and entries that left,
+  for the functions of `on_leave`. Its shelf has the entries with tags.
+
+  For Lfu, weights and `Settings.memory` the keeper decides, so it must know
+  each entry. Who puts tells it the key and which version it wrote. A process
+  can be stopped after its write and before its message: the table counts
+  writes, the keeper counts messages, and when some are missing for good, it
+  looks for the entries that it doesn't know (`look_for_strays`).
+
+  In both, forgetting (a key, a tag, everything) is done by the keeper, and
+  who asked for it waits for the answer.
 
   Two processes that write one key may tell so in the other order. So the
   keeper believes no message: it looks which version the table has now. If
   it's another one, that write tells of itself, or did already. And it takes
   an entry out by its version, never a newer one than it knows.
 
-  A process can be stopped after its write and before its message. The table
-  counts writes, the keeper counts messages; when some are missing for good,
-  it looks for the entries that it doesn't know (`look_for_strays`).
+  Who computes a missing value claims its key in the table, and whatever is
+  written or forgotten meanwhile ends the claim. Only when somebody else wants
+  that value too is the keeper asked: it knows who waits, and gives the turn
+  to another one when the process that computes ends.
 */
 
 // The answer about a store, or about an entry kept near it.
@@ -1309,6 +1324,8 @@ enum Ask[K: Key, V] {
   Release(name: String, owner: Int, answer: Channel[Bool])
 
   Fetch // an errand waits in the other channel
+  Look  // see shared.Table.news
+  Loaded(ms: Int) // a value was computed, and nobody waited for it
 }
 
 /*
@@ -1342,6 +1359,7 @@ type Flight[K: Key, V] {
   asker: Int // the question that got the turn
   who: Process
   was: Int // the version there when it began: its value is written over that one only
+  began: Int // the message it began with
   waiting: List[Waiter[V]] = []
   watch: Process? = none // tells when `who` ends, once somebody waits
 }
@@ -1352,7 +1370,17 @@ type Waiter[V] {
   answer: Channel[Turn[V]]
 }
 
+// The change of an entry was told before the put of that entry.
+type Await {
+  put: Int = 0 // the version whose put hasn't been told; 0: none
+  now: Int = 0 // the version it was changed to in the end
+}
+
 let FREE = -1
+
+// A flight has the number of its claim. Those without one (a refresh, a cache
+// with a store) are counted from here, where no claim comes.
+let UNCLAIMED = 4_000_000_000_000_000_000
 
 type Held {
   owner: Int
@@ -1371,7 +1399,12 @@ type Keeper[K: Key, V] {
   errands: Channel[Errand[K, V]]
   table: shared.Table[K, V]
   shelf: Local[K, Int] // each entry's version, and all that decides who leaves
+  light: Bool          // the table decides that: the shelf has the entries with tags
+  claims: Bool         // no store: who computes claims the key in the table
 
+  look_at: Int = -1              // light: when to clean the table; -1: nothing to do there
+  many_tagged: Int = 64          // light: at so many, those that left are dropped from the shelf
+  before: Stats = Stats()        // light: what the table counted before reset_stats
   written: Int = 0               // writes the table counted, and we know of
   unsure: Int = 0                // writes since we last compared the two
   lost: Int = 0                  // writes that nobody will tell of any more
@@ -1381,15 +1414,17 @@ type Keeper[K: Key, V] {
   missing_since: Int = -1        // since when a write is missing; -1: none is
   heard: Int = 0                 // messages so far
   empty: Bool = false            // nobody was waiting to be heard, the last time it looked
-  awaited: Map[K, Int] = {}      // a version that was swapped before we heard of it
+  awaited: Map[K, Await] = {}      // a version that was swapped before we heard of it
+  awaited_long: Map[K, Await] = {} // light: older ones, soon given up
   most_bytes: Int                // Settings.memory
   read_before: shared.Reads = shared.Reads(0, 0) // reset_stats: what doesn't count
 
   flights: Map[Int, Flight[K, V]] = {}
   flying: Map[K, Int] = {}         // the flight whose value will be kept
   last_flight: Int
-  tag_cuts: Map[String, Int] = {}  // flights up to this one started before the tag was forgotten
+  tag_cuts: Map[String, Int] = {}  // the message that forgot the tag: flights from before are cut
   landed: List[Waiter[V]] = []     // who waited for the last flight that ended
+  settled: Bool = false            // what `try_lead` did
   many_flights: Int = 64           // at so many, the ones nobody will finish are dropped
 
   locks: Map[String, Held] = {}
@@ -1404,7 +1439,7 @@ type Keeper[K: Key, V] {
   // question, or a cache that's asked all the time would never do them.
   fn nap(self) -> Int {
     // Most caches: Lru, without times or locks.
-    if self.shelf.listed == 0 and self.queued == 0 and self.missing_since < 0 {
+    if self.shelf.listed == 0 and self.queued == 0 and self.missing_since < 0 and self.look_at < 0 {
       return 0
     }
 
@@ -1419,6 +1454,9 @@ type Keeper[K: Key, V] {
     }
     if self.missing_since >= 0 and (next == 0 or self.missing_since + every < next) {
       next = self.missing_since + every
+    }
+    if self.look_at >= 0 and (next == 0 or self.look_at < next) {
+      next = self.look_at > 0 ? self.look_at : 1
     }
     if next == 0 {
       return 0
@@ -1436,6 +1474,9 @@ type Keeper[K: Key, V] {
     }
     self.shelf.sweep()
     self.look_for_strays()
+    if self.look_at >= 0 and self.look_at <= time.now_ms() {
+      self.clean()
+    }
 
     if self.queued > 0 {
       let now = time.now_ms()
@@ -1447,6 +1488,27 @@ type Keeper[K: Key, V] {
           none -> {}
         }
       }
+    }
+  }
+
+  // Light: frees what has ended in the table, and plans the next time. In a big
+  // table this takes a while: a hundredth of the time at most.
+  private var fn clean(self) {
+    let start = time.now_ms()
+    self.table.clean()
+    if self.leavers.len() > 0 {
+      tell_left(self.table, self.leavers)
+    }
+
+    self.look_at = -1
+    self.plan(time.now_ms() - start)
+  }
+
+  // Is there anything to look at in the table, now and then?
+  private var fn plan(self, took: Int) {
+    if self.light and self.look_at < 0 and (self.leavers.len() > 0 or self.table.timed() > 0) {
+      let every = self.shelf.settings.sweep
+      self.look_at = time.now_ms() + (took * 100 > every ? took * 100 : every)
     }
   }
 
@@ -1469,8 +1531,7 @@ type Keeper[K: Key, V] {
       PutWith(key, version, keep) -> {
         self.wrote(key, version, keep.tags)
         if self.there {
-          self.shelf.put_with(key, version, shelved(keep))
-          self.lighten()
+          self.shelve(key, version, keep)
         }
       }
 
@@ -1515,7 +1576,7 @@ type Keeper[K: Key, V] {
       ForgetTag(name, answer) -> {
         self.shelf.forget_tag(name)
         if self.flights.len() > 0 {
-          self.tag_cuts[name] = self.last_flight
+          self.tag_cuts[name] = self.heard
         }
         answer.send(true)
       }
@@ -1534,6 +1595,7 @@ type Keeper[K: Key, V] {
         self.table.clear()
         self.listen()
         self.flying = {}
+        self.plan(0)
         answer.send(true)
       }
 
@@ -1552,13 +1614,15 @@ type Keeper[K: Key, V] {
       }
 
       Resize(entries, weight) -> {
-        self.shelf.resize(entries, weight)
+        if not self.light {
+          self.shelf.resize(entries, weight)
+        }
         self.remember_me()
       }
 
       Report(answer) -> {
         let reads = self.table.reads()
-        var s = self.shelf.stats()
+        var s = self.light ? self.light_stats() : self.shelf.stats()
         s.hits += reads.hits - self.read_before.hits
         s.misses += reads.misses - self.read_before.misses
         answer.send(s)
@@ -1567,6 +1631,8 @@ type Keeper[K: Key, V] {
       ResetStats -> {
         self.shelf.reset_stats()
         self.read_before = self.table.reads()
+        let gone = self.table.gone()
+        self.before = Stats(puts: self.table.writes(), evicted: gone.evicted, expired: gone.ended)
       }
 
       Note(seen) -> match seen {
@@ -1585,6 +1651,7 @@ type Keeper[K: Key, V] {
       Fail(flight, why, ms) -> {
         self.shelf.did.load_failures += 1
         self.shelf.did.load_ms += ms
+        self.unclaim(flight)
         self.land(flight)
         for w in self.landed {
           w.answer.send(Broken(why))
@@ -1613,7 +1680,53 @@ type Keeper[K: Key, V] {
         some(e) -> self.run(e)
         none -> {}
       }
+
+      Look -> self.plan(0)
+
+      Loaded(ms) -> {
+        self.shelf.did.loads += 1
+        self.shelf.did.load_ms += ms
+      }
     }
+  }
+
+  // The table's own counts, since reset_stats.
+  private fn light_stats(self) -> Stats {
+    let gone = self.table.gone()
+    var s = self.shelf.stats()
+    s.puts = self.table.writes() - self.before.puts
+    s.evicted = gone.evicted - self.before.evicted
+    s.expired = gone.ended - self.before.expired
+    s.entries = self.table.len()
+    s.weight = s.entries
+    s
+  }
+
+  // An entry is in the table: what the shelf has to know of it.
+  private var fn shelve(self, key: K, version: Int, keep: Keep) {
+    if not self.light {
+      self.shelf.put_with(key, version, shelved(keep))
+      self.lighten()
+    } else if keep.tags.len() == 0 {
+      self.shelf.forget(key)
+    } else {
+      self.shelf.put_with(key, version, Keep(tags: keep.tags))
+      self.drop_untagged()
+    }
+  }
+
+  // Light: nobody tells when an entry with tags leaves. Those that aren't
+  // there in any version are dropped from the shelf once in a while.
+  private var fn drop_untagged(self) {
+    if self.shelf.len() < self.many_tagged {
+      return
+    }
+    for e in self.shelf.entries() {
+      if self.table.version_of(e.key) == 0 {
+        self.shelf.forget(e.key)
+      }
+    }
+    self.many_tagged = self.shelf.len() * 2 + 64
   }
 
   // An entry that leaves the shelf leaves the table: that version of it. Who
@@ -1641,22 +1754,33 @@ type Keeper[K: Key, V] {
   // ------------------------------------------------ what others wrote
 
   // Somebody wrote `key`: what is computed for it now comes too late.
-  // `there`: is that version still the one in the table?
+  // `there`: does the shelf have to know this version?
   private var fn wrote(self, key: K, version: Int, tags: List[String]) {
     self.count_write()
     self.flying.remove(key)
 
-    self.there = self.table.version_of(key) == version
-    if self.awaited.len() > 0 {
+    let now = self.table.version_of(key)
+    self.there = now == version
+    if self.awaited.len() + self.awaited_long.len() > 0 {
+      let waits = self.awaits(key)
       if self.there {
-        self.awaited.remove(key)
-      } else if (self.awaited[key] ?? 0) == version {
+        self.arrived(key)
+      } else if waits.put == version {
         // A change of this value was faster to tell. The tags are still its own.
-        self.awaited.remove(key)
+        self.arrived(key)
         if self.shelf.holds(key) {
           self.shelf.retag(key, tags)
+        } else if tags.len() > 0 {
+          self.shelve(key, waits.now, Keep(tags: tags))
         }
+        return
       }
+    }
+
+    // The table has a newer one already, whose message will come. It may be a
+    // change of this one, and then it needs these tags.
+    if now > version and version > (self.shelf.peek_any(key) ?? 0) {
+      self.there = true
     }
   }
 
@@ -1666,30 +1790,57 @@ type Keeper[K: Key, V] {
     self.flying.remove(key)
 
     if self.table.version_of(key) != version {
-      if self.awaited.len() > 0 and (self.awaited[key] ?? 0) == version {
-        self.awaited[key] = was
+      let waits = self.awaits(key)
+      if waits.put == version {
+        self.await_put(key, was, waits.now)
       }
       return
     }
 
     let known = self.shelf.peek_any(key) ?? 0
-    if known > 0 {
+    if self.light {
+      if known == was {
+        self.shelf.swap(key, version, weight)
+      }
+    } else if known > 0 {
       self.shelf.swap(key, version, weight)
     } else {
       self.shelf.put_plain(key, version, 0, weight)
       self.shelf.recheck(key)
     }
     if known == was {
-      self.awaited.remove(key)
+      self.arrived(key)
     } else {
-      self.awaited[key] = was
+      self.await_put(key, was, version)
     }
     self.lighten()
+  }
+
+  private fn awaits(self, key: K) -> Await {
+    self.awaited[key] ?? self.awaited_long[key] ?? Await()
+  }
+
+  private var fn arrived(self, key: K) {
+    self.awaited.remove(key)
+    self.awaited_long.remove(key)
+  }
+
+  // Light: only an entry with tags is ever told of. The others are given up
+  // when a thousand more were changed.
+  private var fn await_put(self, key: K, put: Int, now: Int) {
+    if self.light and self.awaited.len() >= 1_000 {
+      self.awaited_long = self.awaited
+      self.awaited = {}
+    }
+    self.awaited[key] = Await(put, now)
   }
 
   // One more write that we know of. The table's count is in 64 places, which
   // others write: we look once in a while, and when nobody asks anything.
   private var fn count_write(self) {
+    if self.light {
+      return
+    }
     self.written += 1
     self.unsure += 1
     if self.unsure >= 64 or self.missing_since >= 0 {
@@ -1715,7 +1866,12 @@ type Keeper[K: Key, V] {
   // The version `version` of `key` is forgotten.
   private var fn out(self, key: K, version: Int) {
     self.flying.remove(key)
-    if version > 0 {
+    if version == 0 {
+      match self.table.claimed(key) {
+        some(c) -> self.table.drop(key, c.version) // what's computed now comes too late
+        none -> {}
+      }
+    } else {
       if self.leavers.len() == 0 {
         self.table.drop(key, version)
       } else {
@@ -1801,7 +1957,9 @@ type Keeper[K: Key, V] {
   var fn begin(self) {
     match self.memo.receive_within(0).value() {
       some(m) -> {
-        self.shelf.resize(m.entries, m.weight)
+        if not self.light {
+          self.shelf.resize(m.entries, m.weight)
+        }
         self.leavers = m.leavers
         // It died, and with it the tags and weights of what is in the table.
         self.table.clear()
@@ -1818,6 +1976,7 @@ type Keeper[K: Key, V] {
     }
     self.listen()
     self.remember_me()
+    self.plan(0)
   }
 
   // The cache is closed: the processes started here end too.
@@ -1844,8 +2003,8 @@ type Keeper[K: Key, V] {
         self.leavers.push(left)
         self.listen()
         self.remember_me()
+        self.plan(0)
       }
-
     }
   }
 
@@ -1856,6 +2015,14 @@ type Keeper[K: Key, V] {
     one may. The others wait, and get what the first one computes.
   */
   private var fn lead(self, key: K, asker: Waiter[V], refresh: Bool) {
+    self.settled = false
+    while not self.settled { // again, when a claim was faster than ours
+      self.try_lead(key, asker, refresh)
+    }
+  }
+
+  private var fn try_lead(self, key: K, asker: Waiter[V], refresh: Bool) {
+    self.settled = true
     var was = 0
     match self.table.look(key) {
       some(there) -> {
@@ -1872,6 +2039,9 @@ type Keeper[K: Key, V] {
       none -> {}
     }
 
+    if self.claims and was == 0 {
+      self.look_up_claim(key)
+    }
     let id = self.flying[key] ?? 0
     match self.flights[id] {
       some(f) -> {
@@ -1892,11 +2062,42 @@ type Keeper[K: Key, V] {
 
       none -> {
         self.last_flight += 1
-        self.flights[self.last_flight] = Flight(key, asker.asker, asker.who, was)
-        self.flying[key] = self.last_flight
-        asker.answer.send(Yours(self.last_flight))
-        self.clear_flights()
+        let claims = self.claims and was == 0
+        let new = claims ? self.table.claim(key, asker.who, self.shelf.settings.longest) : self.last_flight
+        self.settled = new > 0
+        if self.settled {
+          self.flights[new] = Flight(key, asker.asker, asker.who, was, self.heard)
+          self.flying[key] = new
+          asker.answer.send(Yours(new))
+          self.clear_flights()
+        }
       }
+    }
+  }
+
+  // Who computes `key` now? It claimed it without a word to us. From here on
+  // it knows that somebody waits.
+  private var fn look_up_claim(self, key: K) {
+    match self.table.claimed(key) {
+      some(c) -> {
+        self.flying[key] = c.version
+        if not self.flights.has(c.version) {
+          self.flights[c.version] = Flight(key, 0, c.who, 0, self.heard)
+        }
+      }
+      none -> if (self.flying[key] ?? UNCLAIMED) < UNCLAIMED {
+        self.flying.remove(key) // it was written or forgotten meanwhile
+      }
+    }
+  }
+
+  // Nobody computes for this claim any more.
+  private fn unclaim(self, id: Int) {
+    match self.flights[id] {
+      some(f) -> if id < UNCLAIMED {
+        self.table.drop(f.key, id)
+      }
+      none -> {}
     }
   }
 
@@ -1908,6 +2109,7 @@ type Keeper[K: Key, V] {
     for id in self.flights.keys() {
       match self.flights[id] {
         some(f) -> if f.waiting.len() == 0 and f.who.ended() {
+          self.unclaim(id)
           self.flights.remove(id)
           if self.is_current_of(f.key, id) {
             self.flying.remove(f.key)
@@ -1936,14 +2138,21 @@ type Keeper[K: Key, V] {
     self.shelf.did.loads += 1
     self.shelf.did.load_ms += ms
 
-    var fresh = store and self.is_current(id)
-    for name in keep.tags {
-      if (self.tag_cuts[name] ?? 0) >= id and id > 0 {
-        fresh = false
+    // Whether a claim still stands, the table knows.
+    let flight = self.flights[id]
+    var fresh = store and (id < UNCLAIMED or self.is_current(id))
+    match flight {
+      some(f) -> for name in keep.tags {
+        if (self.tag_cuts[name] ?? -1) >= f.began {
+          fresh = false
+        }
       }
+      none -> {}
     }
     if fresh {
-      self.keep_new(key, value, keep, self.flights[id])
+      self.keep_new(key, id, value, keep, flight)
+    } else if store {
+      self.unclaim(id)
     }
 
     self.hand(id, value)
@@ -1951,17 +2160,19 @@ type Keeper[K: Key, V] {
 
   // Keeps a value that was computed, unless somebody wrote another one since
   // the computation began. The message about that may still be on its way.
-  private var fn keep_new(self, key: K, value: V, keep: Keep, flight: Flight[K, V]?) {
+  private var fn keep_new(self, key: K, id: Int, value: V, keep: Keep, flight: Flight[K, V]?) {
     var was = 0
     match flight {
       some(f) -> was = self.table.version_of(key) == f.was ? f.was : 0
       none -> {}
     }
-    let version = self.table.write(key, value, life_of(keep), was)
+    let claim = id > 0 and id < UNCLAIMED
+    let life = life_of(keep)
+    let version = claim ? self.table.fill(key, value, life, id).version : self.table.write(key, value, life, was)
     if version > 0 {
       self.written += 1
-      self.shelf.put_with(key, version, shelved(keep))
-      self.lighten()
+      self.shelve(key, version, keep)
+      self.plan(0)
     }
   }
 
@@ -2006,29 +2217,16 @@ type Keeper[K: Key, V] {
     }
   }
 
-  // The next one who waits computes.
+  // The next one who waits computes. They all ask again, in their order.
   private var fn next_turn(self, id: Int) {
     match self.flights[id] {
       some(f) -> {
-        if f.waiting.len() == 0 {
-          self.land(id)
-          return
+        self.unclaim(id)
+        self.land(id)
+        let waited = self.landed
+        for w in waited {
+          self.lead(f.key, w, false)
         }
-        match f.watch {
-          some(p) -> p.stop()
-          none -> {}
-        }
-
-        var flight = f
-        let next = flight.waiting.remove_at(0)
-        flight.asker = next.asker
-        flight.who = next.who
-        flight.watch = none
-        if flight.waiting.len() > 0 {
-          flight.watch = spawn mind(next.who, self.inbox, id)
-        }
-        self.flights[id] = flight
-        next.answer.send(Yours(id))
       }
       none -> {}
     }
@@ -2141,7 +2339,8 @@ private fn keep[K: Key, V](
   errands: Channel[Errand[K, V]],
   memo: Channel[Memo[K, V]],
   settings: Settings,
-  most_bytes: Int
+  most_bytes: Int,
+  far: Bool
 ) {
   if settings.urgent {
     process.High.set_priority()
@@ -2151,6 +2350,11 @@ private fn keep[K: Key, V](
   var s = settings
   s.ttl = 0
   s.idle = 0
+  let light = is_light(settings)
+  if light {
+    s.entries = 0
+    s.weight = 0
+  }
   var shelf: Local[K, Int] = local_with(s)
   shelf.watch = Watch(table.reads_of, table.expires_in)
   var k: Keeper[K, V] = Keeper(
@@ -2158,10 +2362,12 @@ private fn keep[K: Key, V](
     errands: errands,
     table: table,
     shelf: shelf,
+    light: light,
+    claims: not far,
     memo: memo,
     most_bytes: most_bytes,
     // Not from 0: values from before a new start have numbers too.
-    last_flight: math.random_int(1, MOST)
+    last_flight: UNCLAIMED + math.random_int(1, MOST)
   )
   k.begin()
 
@@ -2206,17 +2412,18 @@ private fn guard_of[K: Key, V](
   inbox: Channel[Ask[K, V]],
   errands: Channel[Errand[K, V]],
   settings: Settings,
-  most_bytes: Int
+  most_bytes: Int,
+  far: Bool
 ) {
   let memo: Channel[Memo[K, V]] = channel()
-  let _ = process.supervise_with([spawn keep(table, inbox, errands, memo, settings, most_bytes)], MOST, 1)
+  let _ = process.supervise_with([spawn keep(table, inbox, errands, memo, settings, most_bytes, far)], MOST, 1)
 }
 
 // What writes took out of the table since the last time, for all who listen.
 private fn tell_left[K: Key, V](table: shared.Table[K, V], leavers: List[Channel[Leaver[K, V]]]) {
   for x in table.left() {
     for l in leavers {
-      l.send(Leaver(x.key, x.value, x.ended ? Expired : Replaced))
+      l.send(Leaver(x.key, x.value, x.evicted ? Evicted : (x.ended ? Expired : Replaced)))
     }
   }
 }
@@ -2259,7 +2466,8 @@ type Cache[K: Key, V] {
   errands: Channel[Errand[K, V]]
   table: shared.Table[K, V]
   refreshed: shared.Table[K, Bool] // the old values that a process computes again
-  open: Channel[Bool]              // closed with the cache
+  tagging: shared.Table[Int, Bool] // light: has something once an entry got a tag
+  light: Bool                      // the table decides who leaves
   weigh: (fn(K, V) -> Int)? = none
   far: Far[V]? = none // where the entries are, when it isn't in memory
 
@@ -2273,7 +2481,7 @@ type Cache[K: Key, V] {
         let value = self.table.get(key)
         match value {
           some(_) -> {}
-          none -> self.check_open()
+          none -> self.tell_news()
         }
         value
       }
@@ -2358,7 +2566,31 @@ type Cache[K: Key, V] {
     let k = settled(self.settings, self.weigh, key, value, keep)
     match self.far {
       some(f) -> self.far_put(f, key, value, k)
-      none -> self.inbox.send(PutWith(key, self.table.write(key, value, life_of(k), -1), k))
+      none -> self.told(key, k, self.write(key, value, k, -1))
+    }
+  }
+
+  // Writes the table. Who changes the entry must know that there are tags.
+  private fn write(self, key: K, value: V, keep: Keep, was: Int) -> Int {
+    if self.light and keep.tags.len() > 0 and not self.tagging.has(0) {
+      self.tagging.put(0, true)
+    }
+    self.table.write(key, value, life_of(keep), was)
+  }
+
+  // Tells the keeper what it has to know about a write.
+  private fn told(self, key: K, keep: Keep, version: Int) {
+    if not self.light or keep.tags.len() > 0 {
+      self.inbox.send(PutWith(key, version, keep))
+    }
+    self.tell_news()
+  }
+
+  // Light: is there something to do for the keeper? After `close` there always
+  // is, and the message stops the process that sends it.
+  private fn tell_news(self) {
+    if self.table.news() {
+      self.inbox.send(Look)
     }
   }
 
@@ -2368,6 +2600,15 @@ type Cache[K: Key, V] {
       some(_) -> self.put_with(key, value, Keep(ttl: ttl == 0 ? FOREVER : ttl))
       none -> {
         let idle = self.settings.idle
+        if self.light {
+          if ttl == 0 and idle == 0 {
+            self.table.put(key, value)
+          } else {
+            self.table.put_with(key, value, shared.Life(ttl, idle))
+          }
+          self.tell_news()
+          return
+        }
         let weight = weight_of(self.settings, self.weigh, key, value, 0)
         let version = self.table.write(key, value, shared.Life(ttl, idle), -1)
         self.inbox.send(Put(key, version, first_end(ttl, idle), weight))
@@ -2401,7 +2642,7 @@ type Cache[K: Key, V] {
       none -> {
         let version = self.table.write(key, value, life_of(k), 0)
         if version > 0 {
-          self.inbox.send(PutWith(key, version, k))
+          self.told(key, k, version)
         }
         version > 0
       }
@@ -2445,7 +2686,14 @@ type Cache[K: Key, V] {
           let k = settled(self.settings, self.weigh, key, v, Keep())
           let version = was == 0 ? self.table.write(key, v, life_of(k), 0) : self.table.swap(key, v, was)
           if version > 0 {
-            self.inbox.send(was == 0 ? PutWith(key, version, k) : Swap(key, version, was, k.weight))
+            if was == 0 {
+              self.told(key, k, version)
+            } else {
+              if not self.light or self.tagging.has(0) {
+                self.inbox.send(Swap(key, version, was, k.weight))
+              }
+              self.tell_news()
+            }
             return v
           }
         }
@@ -2471,9 +2719,10 @@ type Cache[K: Key, V] {
       }
       none -> {
         let there = self.table.touch(key, shared.Life(capped(ms), self.settings.idle))
-        if there {
+        if there and not self.light {
           self.inbox.send(Touched(key))
         }
+        self.tell_news()
         there
       }
     }
@@ -2516,12 +2765,55 @@ type Cache[K: Key, V] {
         v
       }
       none -> {
+        let claim = self.claim(key, keep)
+        if claim > 0 {
+          return self.compute_claimed(key, claim, keep, make)
+        }
         let turn = self.turn(key, false)
         match turn {
           Here(v) -> v
           Broken(e) -> return e
           _ -> self.compute(key, flight_of(turn), keep, make)
         }
+      }
+    }
+  }
+
+  /*
+    The turn to compute `key`, without asking the keeper; 0 when it has to be
+    asked: somebody computes it already, the entries are in a store, or the
+    value will have tags, which may be forgotten meanwhile.
+  */
+  private fn claim(self, key: K, keep: Keep) -> Int {
+    match self.far {
+      some(_) -> return 0
+      none -> {}
+    }
+    if keep.tags.len() > 0 or (keep.fresh > 0 and self.refreshed.has(key)) {
+      return 0
+    }
+    self.table.claim(key, process.current(), self.settings.longest)
+  }
+
+  // This process computes `key`, and tells the keeper when others want it.
+  private fn compute_claimed(self, key: K, claim: Int, keep: Keep, make: fn() -> V!) -> V! {
+    let start = time.now_ms()
+    match make() {
+      ok(v) -> {
+        let ms = time.now_ms() - start
+        let k = settled(self.settings, self.weigh, key, v, keep)
+        let filled = self.table.fill(key, v, life_of(k), claim)
+        if filled.version > 0 {
+          self.told(key, k, filled.version)
+        }
+        // A claim that is over can't say whether somebody waited.
+        self.inbox.send(filled.wanted or filled.version == 0 ? Finish(key, claim, v, k, ms, false) : Loaded(ms))
+        v
+      }
+      err(e) -> {
+        self.table.drop(key, claim)
+        self.inbox.send(Fail(claim, e, time.now_ms() - start))
+        return e
       }
     }
   }
@@ -2606,7 +2898,7 @@ type Cache[K: Key, V] {
   // ------------------------------------------------ what is in memory
 
   fn len(self) -> Int {
-    self.stats().entries
+    self.light ? self.table.len() : self.stats().entries
   }
 
   // Every entry, the next to leave first.
@@ -2632,6 +2924,9 @@ type Cache[K: Key, V] {
   }
 
   private fn in_order(self) -> List[K] {
+    if self.light {
+      return self.table.leaving(0)
+    }
     let answer: Channel[List[K]] = channel()
     self.inbox.send(Order(answer))
     self.heard(answer, [])
@@ -2639,6 +2934,10 @@ type Cache[K: Key, V] {
 
   // The key of the entry that would leave next, if one had to.
   fn next_out(self) -> K? {
+    if self.light {
+      let next = self.table.leaving(1)
+      return next.len() == 0 ? none : next[0]
+    }
     let answer: Channel[Got[K]] = channel()
     self.inbox.send(Next(answer))
     self.heard(answer, Got()).value
@@ -2651,6 +2950,9 @@ type Cache[K: Key, V] {
 
   // Another size: at most `entries` and `weight` (0: no limit).
   fn resize(self, entries: Int, weight: Int) {
+    if self.light {
+      limit(self.table, capped(entries), capped(weight), self.settings)
+    }
     self.inbox.send(Resize(entries, weight))
   }
 
@@ -2680,8 +2982,8 @@ type Cache[K: Key, V] {
   // Ends the keeper and frees the entries. Using the cache after that stops
   // the process that does.
   fn close(self) {
-    self.open.close()
     self.inbox.close()
+    self.table.alarm() // from now on, every write and every miss tells the keeper
   }
 
   // ------------------------------------------------ inside
@@ -2697,15 +2999,6 @@ type Cache[K: Key, V] {
     let answer: Channel[Bool] = channel()
     ask(answer)
     let _ = self.heard(answer, false)
-  }
-
-  // Nobody hears a `get`. One that finds nothing looks whether the cache is
-  // still open, and stops the process if not, as any other question does.
-  private fn check_open(self) {
-    match self.open.receive_within(0) {
-      Closed -> self.inbox.send(ResetStats)
-      _ -> {}
-    }
   }
 
   private fn find(self, key: K) -> Got[V] {
@@ -2742,7 +3035,7 @@ type Cache[K: Key, V] {
     match self.table.find(key) {
       some(there) -> Got(there.value, there.old)
       none -> {
-        self.check_open()
+        self.tell_news()
         Got()
       }
     }
@@ -2851,9 +3144,9 @@ type Cache[K: Key, V] {
   private fn keep_near(self, key: K, value: V, tags: List[String], was: Int) {
     if self.settings.near > 0 {
       let keep = settled(self.settings, self.weigh, key, value, Keep(ttl: self.settings.near, tags: tags))
-      let version = self.table.write(key, value, life_of(keep), was)
+      let version = self.write(key, value, keep, was)
       if version > 0 {
-        self.inbox.send(PutWith(key, version, keep))
+        self.told(key, keep, version)
       }
     }
   }
@@ -3039,8 +3332,27 @@ private fn start_with[K: Key, V](s: Settings, most_bytes: Int, weigh: (fn(K, V) 
   let inbox: Channel[Ask[K, V]] = channel(s.inbox)
   let errands: Channel[Errand[K, V]] = channel()
   let table: shared.Table[K, V] = shared.table()
-  spawn guard_of(table, inbox, errands, s, most_bytes)
-  Cache(s, inbox, errands, table, shared.table(), channel(), weigh, far)
+  let light = is_light(s)
+  if light {
+    limit(table, s.entries, s.weight, s)
+  }
+  let stored = match far {
+    some(_) -> true
+    none -> false
+  }
+  spawn guard_of(table, inbox, errands, s, most_bytes, stored)
+  Cache(s, inbox, errands, table, shared.table(), shared.table(), light, weigh, far)
+}
+
+// Whether the table can decide who leaves, see "the keeper".
+private fn is_light(s: Settings) -> Bool {
+  s.policy != Lfu and s.weight == 0 and s.memory == ""
+}
+
+// The limit of a light cache. There, each entry weighs 1.
+private fn limit[K: Key, V](table: shared.Table[K, V], entries: Int, weight: Int, s: Settings) {
+  let most = entries == 0 or (weight > 0 and weight < entries) ? weight : entries
+  table.limit(most, s.policy == Fifo ? 0 : s.chances)
 }
 
 // "512 MB" in bytes; 0 for "".
@@ -3087,6 +3399,7 @@ private fn clean(settings: Settings) -> Settings {
   }
   s.wait = s.wait < 1 ? 1 : capped(s.wait)
   s.patience = capped(s.patience)
+  s.longest = s.longest < 1 ? 1 : capped(s.longest)
   s.near = capped(s.near)
   s
 }

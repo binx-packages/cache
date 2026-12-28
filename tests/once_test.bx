@@ -126,8 +126,8 @@ fn test_a_crash_that_nobody_waited_for() {
   assert_eq(c.remember("latte", 60_000, fn() => 550) ?? 0, 550)
 }
 
-fn never(c: cache.Cache[Int, Int], key: Int) {
-  let _ = c.remember(key, 60_000, fn() -> Int {
+fn never(c: cache.Cache[Int, Int], key: Int, tags: List[String]) {
+  let _ = c.tags(tags).remember(key, 60_000, fn() -> Int {
     process.current().stop()
     time.sleep(1)
     1
@@ -138,7 +138,8 @@ fn never(c: cache.Cache[Int, Int], key: Int) {
 fn test_many_that_never_finish() {
   let c: cache.Cache[Int, Int] = cache.new(10)
   for i in 0..200 {
-    let p = spawn never(c, i)
+    // Without tags it says nothing to the keeper.
+    let p = spawn never(c, i, i % 2 == 0 ? [] : ["drinks"])
     let _ = p.wait()
   }
   assert_eq(c.remember(5, 60_000, fn() => 5) ?? 0, 5)
@@ -324,14 +325,19 @@ fn nothing() {}
 // After its keeper died the cache starts again, and old computations still end.
 // Their number says nothing any more: it must not be another one's.
 fn test_a_value_from_before_a_new_start() {
-  let a = latte()
-  let b = latte()
-  let first = cache.flight_of(a.turn("latte", false))
-  let other = cache.flight_of(b.turn("mocha", false))
+  let c = latte()
+  let first = cache.flight_of(c.turn("latte", false))
+  c.table.clear() // as a new keeper does
+  let other = cache.flight_of(c.turn("latte", false))
   assert(first != other)
 
-  b.inbox.send(cache.Finish("latte", first, 525, cache.Keep(), 0, true))
-  assert_eq(b.keys(), [])
+  c.inbox.send(cache.Finish("latte", first, 525, cache.Keep(), 0, true))
+  assert_eq(c.stats().loads, 1)
+  assert_eq(c.keys(), [])
+
+  c.inbox.send(cache.Finish("latte", other, 550, cache.Keep(), 0, true))
+  assert_eq(c.stats().loads, 2)
+  assert_eq(c.get("latte") ?? 0, 550)
 }
 
 // The turn came when its asker had stopped waiting: the next one gets it.
@@ -461,4 +467,28 @@ fn test_a_refresh_that_comes_late_does_nothing() {
   }
   c.set("a", 2)
   assert_eq(c.get("a") ?? 0, 2)
+}
+
+// After `Settings.longest` nobody waits for a computation that began before,
+// and what it gives in the end is older: it isn't kept.
+fn test_a_computation_that_takes_too_long() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(longest: 1_000))
+  let done: Channel[Int] = channel()
+  spawn slow_one(c, done)
+  time.sleep(500)
+  assert(not c.has(1))
+
+  time.sleep(1_000)
+  assert_eq(c.remember(1, 60_000, fn() => 2) ?? 0, 2)
+  assert_eq(done.receive() ?? 0, 1)
+  assert_eq(c.get(1) ?? 0, 2)
+  assert_eq(c.stats().loads, 2)
+}
+
+fn slow_one(c: cache.Cache[Int, Int], done: Channel[Int]) {
+  let made = c.remember(1, 60_000, fn() -> Int {
+    time.sleep(3_000)
+    1
+  })
+  done.send(made ?? 0)
 }

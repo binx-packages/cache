@@ -67,7 +67,9 @@ fn test_times() {
   assert((c.expires_in("b") ?? 0) > 2_000)
 
   time.sleep(3_100)
-  assert_eq(c.keys(), ["b", "c", "d"])
+  let keys = c.keys()
+  assert_eq(keys.len(), 3)
+  assert(not keys.contains("a"))
   // The keeper lets it go by itself: soon, or later on a busy computer.
   for _ in 0..50 {
     if c.stats().expired == 0 {
@@ -258,6 +260,23 @@ fn test_on_leave() {
   assert_eq(more.receive_within(5_000).value() ?? 0, 1)
 }
 
+// The same when the keeper decides who leaves.
+fn test_on_leave_of_a_weighed_cache() {
+  let c: cache.Cache[String, Int] = cache.with(cache.Settings(weight: 2, sweep: 100))
+  let notes: Channel[String] = channel()
+  c.on_leave(fn(key, value, why) => notes.send("{key} {value} {why}"))
+  c.set("a", 1)
+  c.set("b", 2)
+  c.set("c", 3)
+  assert_eq(notes.receive() ?? "", "a 1 evicted")
+
+  c.set("b", 4)
+  assert_eq(notes.receive() ?? "", "b 2 replaced")
+  c.touch("c", 1_000)
+  assert_eq(notes.receive() ?? "", "c 3 expired")
+  assert_eq(c.keys(), ["b"])
+}
+
 fn test_a_function_of_on_leave_that_crashes() {
   let c: cache.Cache[Int, Int] = cache.new(1)
   let told: Channel[Int] = channel()
@@ -366,7 +385,7 @@ fn test_close_while_somebody_computes() {
 fn test_an_urgent_keeper() {
   let c: cache.Cache[String, Int] = cache.with(cache.Settings(urgent: true))
   c.set("a", 1)
-  assert_eq(c.len(), 1)
+  assert_eq(c.stats().entries, 1)
 }
 
 // The keeper dies when it answers on a channel that's closed.
@@ -379,7 +398,12 @@ fn end_keeper[V](c: cache.Cache[Int, V]) {
 // A keeper that died starts again, empty. It still knows its size, and who
 // listens.
 fn test_a_keeper_that_starts_again() {
-  let c: cache.Cache[Int, String] = cache.with(cache.Settings(entries: 0, wait: 1_000))
+  start_again(cache.Settings(entries: 0, wait: 1_000))
+  start_again(cache.Settings(entries: 0, weight: 100, wait: 1_000)) // the keeper decides who leaves
+}
+
+fn start_again(settings: cache.Settings) {
+  let c: cache.Cache[Int, String] = cache.with(settings)
   let left: Channel[Int] = channel()
   c.on_leave(fn(key, value, why) => left.send(key))
   c.resize(3, 0)
@@ -418,7 +442,8 @@ fn test_a_cache_that_does_not_answer_still_reads() {
     errands,
     shared.table(),
     shared.table(),
-    channel()
+    shared.table(),
+    true
   )
   c.set("latte", 525)
   assert_eq(c.get("latte") ?? -1, 525)

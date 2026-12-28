@@ -69,5 +69,26 @@ fn main() -> ! {
   }
   say("remember, a miss", t)
 
+  t = time.now().ns
+  for i in 0..N {
+    sum += c.tags(["even"]).remember(N * 3 + i, 60_000, fn() => i)
+  }
+  say("remember, a miss, with a tag", t)
+
+  let timed: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: SIZE, ttl: 60_000))
+  t = time.now().ns
+  for i in 0..N {
+    timed.set(i, i)
+  }
+  say("Int put, with a time", t)
+
+  let lfu: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: SIZE, policy: cache.Lfu))
+  t = time.now().ns
+  for i in 0..N {
+    lfu.set(i, i)
+  }
+  sum += lfu.len()
+  say("Int put, Lfu", t)
+
   assert(sum > 0)
 }
