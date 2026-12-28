@@ -3,7 +3,7 @@
 */
 
 import cache
-import cache_sketch
+import counting.{sketch}
 import math
 import time
 
@@ -502,13 +502,13 @@ fn test_settings_that_make_no_sense() {
 // ================================================================ the sketch
 
 fn test_the_sketch_counts_and_forgets() {
-  var s = cache_sketch.make(1_000, 10)
-  let latte = cache_sketch.hash("latte", 1)
+  var s = sketch.make(1_000, 10)
+  let latte = sketch.hash("latte", 1)
   for i in 0..9 {
     s.add(latte)
   }
   assert_eq(s.count(latte), 9)
-  assert_eq(s.count(cache_sketch.hash("mocha", 1)), 0)
+  assert_eq(s.count(sketch.hash("mocha", 1)), 0)
 
   for i in 0..20 {
     s.add(latte)
@@ -516,7 +516,7 @@ fn test_the_sketch_counts_and_forgets() {
   assert_eq(s.count(latte), 15) // a counter has 4 bits
 
   for i in 0..10_000 {
-    s.add(cache_sketch.hash("other {i}", 1))
+    s.add(sketch.hash("other {i}", 1))
   }
   assert(s.count(latte) <= 10, "halved: {s.count(latte)}")
 }

@@ -29,7 +29,7 @@
     Store        entries kept somewhere else: Redis, a file, a database
 */
 
-import cache_sketch
+import counting.{sketch}
 import json
 import math
 import process
@@ -200,7 +200,7 @@ type Local[K: Key, V] {
   next: Int = -1 // what `look_out` found
 
   // Lfu only.
-  counts: cache_sketch.Sketch
+  counts: sketch.Sketch
   seed: Int
   hashes: List[Int] = []
 
@@ -241,7 +241,7 @@ type Local[K: Key, V] {
     }
 
     if self.settings.policy == Lfu {
-      self.counts.add(i >= 0 ? self.hashes[i] : cache_sketch.hash("{key}", self.seed))
+      self.counts.add(i >= 0 ? self.hashes[i] : sketch.hash("{key}", self.seed))
     }
 
     if i < 0 {
@@ -527,7 +527,7 @@ type Local[K: Key, V] {
     self.versions.push(0)
     self.at.push(0)
     if self.settings.policy == Lfu {
-      let hash = cache_sketch.hash("{key}", self.seed)
+      let hash = sketch.hash("{key}", self.seed)
       self.counts.add(hash)
       self.hashes.push(hash)
     }
@@ -995,7 +995,7 @@ type Local[K: Key, V] {
     self.window_room = window < 1 ? 1 : window
     self.proven_room = (all - self.window_room) / 100 * s.shielded + (all - self.window_room) % 100 * s.shielded / 100
     if s.policy == Lfu {
-      self.counts = cache_sketch.make(s.entries > 0 ? s.entries : 10_000, s.sample)
+      self.counts = sketch.make(s.entries > 0 ? s.entries : 10_000, s.sample)
     }
   }
 
@@ -1176,7 +1176,7 @@ fn local_with[K: Key, V](settings: Settings) -> Local[K, V] {
   var c: Local[K, V] = Local(
     settings: s,
     plain: s.policy == Lru,
-    counts: cache_sketch.make(1, 1),
+    counts: sketch.make(1, 1),
     seed: math.random_int(1, MOST)
   )
   c.resize(s.entries, s.weight)

@@ -1,5 +1,5 @@
 /*
-  cache_sketch.bx: how often was each key asked for lately? An estimate, in 8 bytes
+  counting/sketch.bx: how often was each key asked for lately? An estimate, in 8 bytes
   per entry of the cache, whatever the number of keys (a count-min sketch, as
   in the TinyLFU paper, https://arxiv.org/abs/1512.00727).
 
