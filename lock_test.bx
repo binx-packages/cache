@@ -71,6 +71,25 @@ fn work(c: cache.Cache[String, Int], out: Channel[Bool]) {
   out.send(true)
 }
 
+// Nothing has an end here, so the keeper sleeps until somebody asks.
+fn test_waiting_for_a_lock_without_an_end() {
+  let c = new_cache()
+  let mine = c.lock("report", 0)
+  assert(mine.get())
+
+  let got: Channel[Bool] = channel()
+  let other = c.lock("report", 0)
+  spawn wait_for(other, got)
+  time.sleep(50)
+  assert(mine.release())
+  assert(got.receive() ?? false)
+  assert(other.release())
+}
+
+fn wait_for(lock: cache.Lock[String, Int], got: Channel[Bool]) {
+  got.send(lock.wait(9_000))
+}
+
 fn test_many_take_turns() {
   let c = new_cache()
   let out: Channel[Bool] = channel()

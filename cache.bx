@@ -201,6 +201,7 @@ type Local[K: Key, V] {
   listed: Int = 0                  // how many are in `sweeps`
   swept: Int = 0                   // the last sweep
   sweeping: Bool = false           // one is going on
+  clock: Int = 0                   // the time, when the last question read it; 0: it didn't
 
   tagged: Map[String, Map[K, Bool]] = {}
   tags_of: Map[K, List[String]] = {}
@@ -236,6 +237,7 @@ type Local[K: Key, V] {
 
     if self.timed {
       let now = time.now_ms()
+      self.clock = now
       if self.over(i, now) {
         self.drop(i, Expired)
         self.miss()
@@ -1219,19 +1221,31 @@ type Keeper[K: Key, V] {
   leavers: List[Channel[Leaver[K, V]]] = []
   memo: Channel[Memo[K, V]]
 
-  // How long the keeper may sleep: 0, until somebody asks.
+  // How long the keeper may sleep: 0, until somebody asks; -1, not at all,
+  // there are chores to do. It's counted to a moment, not from the last
+  // question, or a cache that's asked all the time would never do them.
   fn nap(self) -> Int {
-    var ms = self.shelf.listed > 0 ? self.shelf.settings.sweep : 0
+    // Most caches: Lru, without times or locks.
+    if self.shelf.listed == 0 and self.queued == 0 {
+      return 0
+    }
+
+    let every = self.shelf.settings.sweep
+    var next = self.shelf.listed > 0 ? (self.shelf.swept + 1) * every : 0
     if self.queued > 0 {
-      let now = time.now_ms()
       for held in self.locks.values() {
-        if held.waiting.len() > 0 and held.until > 0 {
-          let left = held.until > now ? held.until - now : 1
-          ms = ms == 0 or left < ms ? left : ms
+        if held.waiting.len() > 0 and held.until > 0 and (next == 0 or held.until < next) {
+          next = held.until
         }
       }
     }
-    ms
+    if next == 0 {
+      return 0
+    }
+
+    // Never long, as the computer's clock may be set back.
+    let left = next - (self.shelf.clock > 0 ? self.shelf.clock : time.now_ms())
+    if left <= 0 { -1 } else if left < every { left } else { every }
   }
 
   // What has to be done without a question: expired entries, expired locks.
@@ -1768,23 +1782,19 @@ private fn keep[K: Key, V](inbox: Channel[Ask[K, V]], errands: Channel[Errand[K,
   )
   k.begin()
 
-  var heard = 0
   while true {
     let ms = k.nap()
-    if ms == 0 {
+    k.shelf.clock = 0
+    if ms < 0 {
+      k.chores()
+    } else if ms == 0 {
       match inbox.receive() {
         some(ask) -> k.hear(ask)
         none -> break
       }
     } else {
       match inbox.receive_within(ms) {
-        Message(ask) -> {
-          k.hear(ask)
-          heard += 1
-          if heard % 64 == 0 or k.queued > 0 {
-            k.chores()
-          }
-        }
+        Message(ask) -> k.hear(ask)
         TimedOut -> k.chores()
         Closed -> break
       }
