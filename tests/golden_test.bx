@@ -1,6 +1,6 @@
 /*
   golden_test.bx: a Local gives the same answers as Go's golang-lru, entry by
-  entry, on a million random questions (testdata/lru.go wrote lru.txt).
+  entry, on a million random questions (tests/data/lru.go wrote lru.txt).
 */
 
 import cache
@@ -79,7 +79,7 @@ fn line(seed: Int) -> String {
 }
 
 fn test_the_same_answers_as_golang_lru() -> ! {
-  let want = fs.read("testdata/lru.txt").trim().split("\n")
+  let want = fs.read("tests/data/lru.txt").trim().split("\n")
   assert_eq(want.len(), 41)
   for seed in 1..41 {
     assert_eq(line(seed), want[seed])

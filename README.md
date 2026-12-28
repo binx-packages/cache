@@ -401,7 +401,7 @@ fn main() -> ! {
 }
 ```
 
-[`examples/files.bx`](examples/files.bx) keeps entries in files, and [`store_test.bx`](store_test.bx) in a SQLite table.
+[`examples/files.bx`](examples/files.bx) keeps entries in files, and [`tests/store_test.bx`](tests/store_test.bx) in a SQLite table.
 
 `get`, `has`, `peek`, `many`, `pull`, `put`, `set`, `forever`, `put_many`, `put_with`, `add`, `touch`, `forget`, `flush`, `remember` and its family, `update`, `increment` and tags all work on a store. What is different there:
 
@@ -525,7 +525,7 @@ If you come from there:
 
 `./test.sh` runs 95 tests, and every line of the package must run. Among them:
 
-- A `Local` and golang-lru get the same million random questions, and must give the same answers, entry by entry: what is found, what leaves, and in which order. ([`golden_test.bx`](golden_test.bx))
+- A `Local` and golang-lru get the same million random questions, and must give the same answers, entry by entry: what is found, what leaves, and in which order. ([`tests/golden_test.bx`](tests/golden_test.bx))
 - Random operations with every policy, with times, weights and tags, and a check of every list inside the cache.
 - 100 processes that ask together for one value; computations that fail, crash, are stopped, take very long, or are forgotten meanwhile.
 
