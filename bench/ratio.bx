@@ -41,24 +41,50 @@ fn trace(kind: Int) -> List[Int] {
   out
 }
 
+fn name(p: cache.Policy) -> String {
+  match p {
+    Lru -> "Lru   "
+    Lfu -> "Lfu   "
+    Fifo -> "Fifo  "
+  }
+}
+
+// One process asks, and the keeper hears of its reads only when somebody has
+// to leave.
+fn shared_ratio(p: cache.Policy, kind: Int) -> Float {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: 1_000, policy: p))
+  for key in trace(kind) {
+    match c.get(key) {
+      some(_) -> {}
+      none -> c.set(key, 1)
+    }
+  }
+  let ratio = c.stats().hit_ratio()
+  c.close()
+  ratio
+}
+
+fn local_ratio(p: cache.Policy, kind: Int) -> Float {
+  var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 1_000, policy: p))
+  for key in trace(kind) {
+    c.find(key)
+    match c.found {
+      some(_) -> {}
+      none -> c.set(key, 1)
+    }
+  }
+  c.stats().hit_ratio()
+}
+
 fn main() {
   for p in [cache.Lru, cache.Lfu, cache.Fifo] {
-    var line = match p {
-      Lru -> "Lru   "
-      Lfu -> "Lfu   "
-      Fifo -> "Fifo  "
-    }
+    var local = "Local {name(p)}"
+    var shared = "Cache {name(p)}"
     for kind in 0..4 {
-      var c: cache.Local[Int, Int] = cache.local_with(cache.Settings(entries: 1_000, policy: p))
-      for key in trace(kind) {
-        c.find(key)
-        match c.found {
-          some(_) -> {}
-          none -> c.set(key, 1)
-        }
-      }
-      line += "  {(c.stats().hit_ratio() * 100.0).fixed(1)}%"
+      local += "  {(local_ratio(p, kind) * 100.0).fixed(1)}%"
+      shared += "  {(shared_ratio(p, kind) * 100.0).fixed(1)}%"
     }
-    print(line)
+    print(local)
+    print(shared)
   }
 }

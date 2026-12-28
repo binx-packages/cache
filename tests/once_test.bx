@@ -264,7 +264,8 @@ fn hurry(c: cache.Cache[String, Int], done: Channel[Bool]) {
 // One that lost its patience is out of the line, and doesn't hold it up.
 fn test_out_of_patience_is_out_of_the_line() {
   let impatient: cache.Cache[String, Int] = cache.with(cache.Settings(patience: 300))
-  let c: cache.Cache[String, Int] = cache.Cache(cache.Settings(), impatient.inbox, impatient.errands)
+  var c = impatient // the same cache, asked with more patience
+  c.settings = cache.Settings()
   let calls: Channel[Int] = channel()
   let out: Channel[Seen] = channel()
   let done: Channel[Bool] = channel()
@@ -320,7 +321,7 @@ fn test_an_end_does_not_overtake_its_value() {
 
 fn nothing() {}
 
-// After a memory limit the cache starts again, and old computations still end.
+// After its keeper died the cache starts again, and old computations still end.
 // Their number says nothing any more: it must not be another one's.
 fn test_a_value_from_before_a_new_start() {
   let a = latte()

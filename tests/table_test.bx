@@ -1,0 +1,482 @@
+// The values are in a table that every process writes, and the keeper hears of
+// it later. What can go wrong between the two: run this with `--seeds 200`,
+// where another process can run between any two steps.
+import cache
+import process
+import shared
+import time
+
+fn small(entries: Int) -> cache.Cache[Int, Int] {
+  cache.with(cache.Settings(entries: entries))
+}
+
+// The keeper has heard all that was sent before, and who had to leave has left.
+fn heard[V](c: cache.Cache[Int, V]) {
+  let _ = c.len()
+}
+
+fn write(c: cache.Cache[Int, Int], me: Int, done: Channel[Bool]) {
+  for i in 0..8 {
+    c.set(i % 2, me * 100 + i)
+  }
+  done.send(true)
+}
+
+fn wait_all(done: Channel[Bool], n: Int) {
+  for _ in 0..n {
+    let _ = done.receive()
+  }
+}
+
+// ------------------------------------------------ two who write one key
+
+fn test_messages_in_the_other_order() {
+  let c = small(10)
+  let first = c.table.write(1, 10, shared.Life(), -1)
+  let second = c.table.write(1, 20, shared.Life(), -1)
+  c.inbox.send(cache.Put(1, second, 0, 1))
+  c.inbox.send(cache.Put(1, first, 0, 1))
+  assert_eq(c.len(), 1)
+  assert_eq(c.get(1) ?? 0, 20)
+
+  // The keeper knows the version that's there: it can take it out.
+  assert(c.forget(1))
+  assert_eq(c.len(), 0)
+  assert(not c.has(1))
+}
+
+fn test_many_who_write_one_key() {
+  let c = small(10)
+  let done: Channel[Bool] = channel()
+  for me in 0..4 {
+    spawn write(c, me, done)
+  }
+  wait_all(done, 4)
+  assert_eq(c.len(), 2)
+  assert_eq(c.table.len(), 2)
+
+  // Nothing stays that nobody would ever evict.
+  c.resize(1, 0)
+  heard(c)
+  assert_eq(c.table.len(), 1)
+}
+
+fn test_a_full_cache_never_keeps_more() {
+  let c = small(5)
+  let done: Channel[Bool] = channel()
+  for me in 0..4 {
+    spawn fill(c, me, done)
+  }
+  wait_all(done, 4)
+  assert_eq(c.len(), 5)
+  assert_eq(c.table.len(), 5)
+  for key in c.keys() {
+    assert(c.has(key))
+  }
+}
+
+// Writers can't run far ahead of the keeper: the inbox is small.
+fn test_not_far_over_its_limit() {
+  let c = small(100)
+  let named: cache.Cache[Int, Int] = cache.named("bounded", cache.Settings(entries: 100))
+  for i in 0..500 {
+    c.set(i, i)
+    named.set(i, i)
+    assert(c.table.len() <= 105, "{c.table.len()} entries")
+    assert(named.table.len() <= 105, "{named.table.len()} entries")
+  }
+  assert_eq(c.len(), 100)
+}
+
+fn fill(c: cache.Cache[Int, Int], me: Int, done: Channel[Bool]) {
+  for i in 0..10 {
+    c.set(me * 5 + i, i)
+  }
+  done.send(true)
+}
+
+// ------------------------------------------------ taking out, and a put
+
+// Its own put after its own forget stays, whatever the others do.
+fn own(c: cache.Cache[Int, Int], me: Int, done: Channel[Bool]) {
+  for i in 0..6 {
+    c.set(me, i)
+    assert_eq(c.get(me) ?? -1, i)
+    match i % 3 {
+      0 -> assert(c.forget(me))
+      1 -> assert_eq(c.pull(me) ?? -1, i)
+      _ -> c.tags(["mine-{me}"]).set(me, i)
+    }
+    if i % 3 == 2 {
+      c.forget_tag("mine-{me}")
+    }
+    assert(not c.has(me))
+    c.set(me, i + 100)
+    assert_eq(c.get(me) ?? -1, i + 100)
+  }
+  done.send(true)
+}
+
+fn test_what_a_process_does_it_sees() {
+  let c = small(100)
+  let done: Channel[Bool] = channel()
+  for me in 0..4 {
+    spawn own(c, me, done)
+  }
+  wait_all(done, 4)
+  assert_eq(c.len(), 4)
+  assert_eq(process.stats().crashed, 0)
+}
+
+fn test_a_flush_and_puts() {
+  let c = small(100)
+  let done: Channel[Bool] = channel()
+  for me in 0..3 {
+    spawn write(c, me, done)
+  }
+  c.flush()
+  wait_all(done, 3)
+  assert_eq(c.len(), c.table.len())
+  c.flush()
+  assert_eq(c.table.len(), 0)
+  assert_eq(c.len(), 0)
+}
+
+fn pull(c: cache.Cache[Int, Int], got: Channel[Int]) {
+  got.send(c.pull(1) ?? 0)
+}
+
+fn test_one_pulls_it() {
+  let c = small(10)
+  c.set(1, 7)
+  let got: Channel[Int] = channel()
+  for _ in 0..5 {
+    spawn pull(c, got)
+  }
+  var sum = 0
+  for _ in 0..5 {
+    sum += got.receive() ?? 0
+  }
+  assert_eq(sum, 7)
+}
+
+// ------------------------------------------------ changes
+
+fn count(c: cache.Cache[Int, Int], done: Channel[Bool]) {
+  for _ in 0..10 {
+    cache.increment(c, 1, 1)
+  }
+  done.send(true)
+}
+
+fn test_no_change_is_lost() {
+  let c = small(10)
+  let done: Channel[Bool] = channel()
+  for _ in 0..4 {
+    spawn count(c, done)
+  }
+  wait_all(done, 4)
+  assert_eq(c.get(1) ?? 0, 40)
+  assert_eq(c.len(), 1)
+  assert(c.forget(1))
+  assert_eq(c.table.len(), 0)
+}
+
+// The change is told before the put it changed: the tags are found all the same.
+fn test_a_change_faster_than_its_put() {
+  let c = small(10)
+  let keep = cache.Keep(tags: ["drinks"])
+  let first = c.table.write(1, 10, shared.Life(), -1)
+  let second = c.table.swap(1, 11, first)
+  let third = c.table.swap(1, 12, second)
+  c.inbox.send(cache.Swap(1, third, second, 1))
+  c.inbox.send(cache.Swap(1, second, first, 1))
+  c.inbox.send(cache.PutWith(1, first, keep))
+  assert_eq(c.get(1) ?? 0, 12)
+  c.forget_tag("drinks")
+  assert(not c.has(1))
+
+  // The put had no tags: the ones of the value before it are over.
+  c.put_with(2, 1, keep)
+  let plain = c.table.write(2, 2, shared.Life(), -1)
+  let changed = c.table.swap(2, 3, plain)
+  c.inbox.send(cache.Swap(2, changed, plain, 1))
+  c.inbox.send(cache.Put(2, plain, 0, 1))
+  c.forget_tag("drinks")
+  assert_eq(c.get(2) ?? 0, 3)
+
+  // It left before the message came.
+  let gone = c.table.write(3, 1, shared.Life(), -1)
+  c.inbox.send(cache.Swap(3, c.table.swap(3, 2, gone), gone, 1))
+  assert(c.forget(3))
+  c.inbox.send(cache.PutWith(3, gone, keep))
+  c.set(3, 5)
+  c.forget_tag("drinks")
+  assert_eq(c.get(3) ?? 0, 5)
+}
+
+fn test_a_change_keeps_the_time_and_the_tags() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(sweep: 100))
+  c.put_with(1, 1, cache.Keep(idle: 1_000, tags: ["drinks"]))
+  for _ in 0..4 {
+    time.sleep(600)
+    assert(c.has(1)) // it's no read: the time goes on
+    let _ = c.get(1)
+  }
+  cache.increment(c, 1, 1)
+  assert((c.expires_in(1) ?? 0) > 0)
+  c.forget_tag("drinks")
+  assert(not c.has(1))
+}
+
+// It was read, so it goes on. The keeper hasn't looked since.
+fn test_a_change_before_the_keeper_looks_at_the_time() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(sweep: 60_000))
+  c.put_with(1, 1, cache.Keep(idle: 1_000, tags: ["drinks"]))
+  for _ in 0..3 {
+    time.sleep(600)
+    let _ = c.get(1)
+  }
+  cache.increment(c, 1, 1)
+  c.forget_tag("drinks")
+  assert(not c.has(1))
+}
+
+// ------------------------------------------------ who leaves
+
+fn test_a_read_is_a_second_chance() {
+  let c = small(3)
+  for i in 0..3 {
+    c.set(i, i)
+  }
+  let _ = c.get(0) // nobody tells the keeper
+  assert_eq(c.next_out() ?? -1, 1)
+  c.set(3, 3)
+  heard(c)
+  assert(c.has(0) and not c.has(1))
+
+  // Also after a flush.
+  c.flush()
+  for i in 0..3 {
+    c.set(i, i)
+  }
+  let _ = c.get(0)
+  c.set(3, 3)
+  heard(c)
+  assert(c.has(0) and not c.has(1))
+}
+
+fn test_so_many_chances() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: 3, chances: 0))
+  for i in 0..3 {
+    c.set(i, i)
+  }
+  let _ = c.get(0)
+  c.set(3, 3)
+  heard(c)
+  assert(not c.has(0)) // reads don't count
+}
+
+// Lfu: the reads are counted when it's the entry's turn to leave.
+fn test_reads_count_for_lfu() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: 10, policy: cache.Lfu))
+  for i in 0..10 {
+    c.set(i, i)
+  }
+  heard(c)
+  for _ in 0..20 {
+    for i in 0..3 {
+      let _ = c.get(i)
+    }
+  }
+  for i in 10..60 {
+    c.set(i, i)
+    heard(c)
+  }
+  for i in 0..3 {
+    assert(c.has(i), "{i} left")
+  }
+}
+
+fn test_next_out_is_one_that_is_there() {
+  let c = small(10)
+  assert_eq(c.next_out() ?? -1, -1)
+  c.put(1, 1, 100)
+  c.set(2, 2)
+  heard(c)
+  time.sleep(200)
+  assert_eq(c.next_out() ?? 0, 2)
+  assert_eq(c.stats().expired, 1)
+}
+
+fn test_a_limit_of_memory() {
+  let c: cache.Cache[Int, String] = cache.with(cache.Settings(entries: 0, memory: "64 KB"))
+  for i in 0..100 {
+    c.set(i, "x".repeat(5_000))
+  }
+  heard(c)
+  assert(c.table.bytes() <= 65_536)
+  assert(c.len() > 5 and c.has(99))
+  assert_eq(c.len(), c.table.len())
+}
+
+// ------------------------------------------------ on_leave
+
+fn test_everything_that_leaves_is_told_once() {
+  let c = small(3)
+  let left: Channel[Int] = channel()
+  c.on_leave(fn(_key, value, _why) { left.send(value) })
+  let done: Channel[Bool] = channel()
+  for me in 0..3 {
+    spawn write(c, me, done)
+  }
+  wait_all(done, 3)
+  c.flush()
+
+  var seen: Map[Int, Bool] = {}
+  for _ in 0..24 {
+    match left.receive() {
+      some(v) -> {
+        assert(not seen.has(v))
+        seen[v] = true
+      }
+      none -> {}
+    }
+  }
+  assert_eq(seen.len(), 24)
+}
+
+// ------------------------------------------------ a process that is stopped
+
+fn write_and_end(c: cache.Cache[Int, Int], key: Int) {
+  let _ = c.table.write(key, 1, shared.Life(), -1) // and it never tells
+}
+
+fn test_a_write_nobody_told_of() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: 10, sweep: 100))
+  let p = spawn write_and_end(c, 1)
+  let _ = p.wait()
+  c.set(2, 2)
+  assert_eq(c.len(), 1)
+  assert_eq(c.table.len(), 2)
+
+  time.sleep(500)
+  assert_eq(c.table.len(), 1)
+  assert_eq(c.get(2) ?? 0, 2)
+
+  // And another time, with the first one given up.
+  let q = spawn write_and_end(c, 3)
+  let _ = q.wait()
+  c.set(2, 3)
+  time.sleep(500)
+  assert_eq(c.table.len(), 1)
+}
+
+// A message that was only slow: its entry stays.
+fn test_a_slow_message_is_no_loss() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(entries: 10, sweep: 100))
+  let version = c.table.write(1, 1, shared.Life(), -1)
+  c.set(2, 2)
+  time.sleep(150)
+  c.inbox.send(cache.Put(1, version, 0, 1))
+  time.sleep(500)
+  assert_eq(c.len(), 2)
+  assert_eq(c.table.len(), 2)
+}
+
+// ------------------------------------------------ remember
+
+// Somebody writes the key while it's computed: the newer value stays.
+fn test_a_put_while_it_is_computed() {
+  let c = small(10)
+  let n = c.remember(1, 60_000, fn() -> Int {
+    c.set(1, 2)
+    1
+  })
+  assert_eq(n ?? 0, 1)
+  assert_eq(c.get(1) ?? 0, 2)
+  assert_eq(c.len(), 1)
+}
+
+// The same, and the keeper hasn't heard of the other value yet.
+fn test_a_computed_value_and_a_newer_one() {
+  let c = small(10)
+  match c.turn(1, false) {
+    Yours(flight) -> {
+      let version = c.table.write(1, 2, shared.Life(), -1)
+      c.inbox.send(cache.Finish(1, flight, 1, cache.Keep(), 0, true))
+      c.inbox.send(cache.Put(1, version, 0, 1))
+    }
+    _ -> panic("nobody else computes it")
+  }
+  assert_eq(c.len(), 1)
+  assert_eq(c.get(1) ?? 0, 2)
+}
+
+// Who is told of a failure can ask again: the next one computes.
+fn test_a_failure_behind_is_over_when_it_is_told() {
+  let told: Channel[Bool] = channel()
+  let c: cache.Cache[Int, Int] = cache.with(
+    cache.Settings(failed: fn(_e) {
+      told.send(true)
+      time.sleep(5_000) // it tells for a long time
+    })
+  )
+  assert_eq(c.flexible(1, 1_000, 600_000, fn() => 1) ?? 0, 1)
+  time.sleep(1_100)
+
+  let fail: fn() -> Int! = fn() -> Int! {
+    error("no price")
+  }
+  assert_eq(c.flexible(1, 1_000, 600_000, fail) ?? 0, 1)
+  let _ = told.receive()
+  assert_eq(c.flexible(1, 1_000, 600_000, fn() => 2) ?? 0, 1)
+  time.sleep(500)
+  assert_eq(c.get(1) ?? 0, 2)
+}
+
+// A write the keeper hasn't heard of is flushed too, and told.
+fn test_a_flush_takes_what_the_keeper_does_not_know() {
+  let c = small(10)
+  let left: Channel[Int] = channel()
+  c.on_leave(fn(_key, value, _why) { left.send(value) })
+  let _ = c.table.write(1, 7, shared.Life(), -1)
+  c.flush()
+  assert_eq(left.receive() ?? 0, 7)
+  assert_eq(c.table.len(), 0)
+}
+
+// A change told before its put, and then another put: the tags are the last one's.
+fn test_a_put_after_a_change_faster_than_its_put() {
+  let c = small(10)
+  let first = c.table.write(1, 1, shared.Life(), -1)
+  c.inbox.send(cache.Swap(1, c.table.swap(1, 2, first), first, 1))
+  heard(c)
+  c.put_with(1, 3, cache.Keep(tags: ["new"]))
+  c.inbox.send(cache.PutWith(1, first, cache.Keep(tags: ["old"])))
+  c.forget_tag("old")
+  assert_eq(c.get(1) ?? 0, 3)
+  c.forget_tag("new")
+  assert(not c.has(1))
+}
+
+// A computation that takes longer than Settings.wait: no other one begins.
+fn test_a_long_computation_behind() {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(wait: 100))
+  let calls: Channel[Int] = channel()
+  let make = fn() -> Int {
+    calls.send(1)
+    time.sleep(1_000)
+    2
+  }
+  assert_eq(c.flexible(1, 1_000, 600_000, fn() => 1) ?? 0, 1)
+  time.sleep(1_100)
+  for _ in 0..3 {
+    assert_eq(c.flexible(1, 1_000, 600_000, make) ?? 0, 1)
+    time.sleep(200)
+  }
+  time.sleep(1_000)
+  assert_eq(c.get(1) ?? 0, 2)
+  let _ = calls.receive()
+  assert_eq(calls.receive_within(0).value() ?? 0, 0)
+}

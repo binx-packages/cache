@@ -7,6 +7,7 @@
 
 import cache
 import process
+import shared
 import time
 
 fn new_prices() -> cache.Cache[String, Int] {
@@ -238,7 +239,10 @@ fn test_on_leave() {
   let notes: Channel[String] = channel()
   let more: Channel[Int] = channel()
   c.on_leave(fn(key, value, why) => notes.send("{key} {value} {why}"))
-  c.on_leave(fn(key, value, why) => more.send(c.len())) // it may use the cache
+  c.on_leave(fn(key, value, why) {
+    let _ = c.len() // it may use the cache
+    more.send(1)
+  })
 
   c.set("a", 1)
   c.set("a", 2)
@@ -251,7 +255,7 @@ fn test_on_leave() {
   assert_eq(notes.receive() ?? "", "a 2 evicted")
   assert_eq(notes.receive() ?? "", "b 3 forgotten")
   assert_eq(notes.receive() ?? "", "d 5 expired") // without a question
-  assert((more.receive_within(5_000).value() ?? 0) > 0)
+  assert_eq(more.receive_within(5_000).value() ?? 0, 1)
 }
 
 fn test_a_function_of_on_leave_that_crashes() {
@@ -313,7 +317,8 @@ fn test_a_name_has_one_keeper() {
   let c: cache.Cache[String, Int] = cache.named("prices", cache.Settings())
   c.set("latte", 525)
   assert_eq(c.get("latte") ?? 0, 525)
-  let p = spawn cache.guard(c.inbox, c.errands, c.settings, "cache.prices")
+  let door: Channel[Channel[cache.Cache[String, Int]]] = channel_named("cache.prices")
+  let p = spawn cache.guard(door, c.settings, 0, "cache.prices")
   match p.wait() {
     Finished -> {}
     _ -> panic("two keepers")
@@ -361,25 +366,37 @@ fn test_close_while_somebody_computes() {
 fn test_an_urgent_keeper() {
   let c: cache.Cache[String, Int] = cache.with(cache.Settings(urgent: true))
   c.set("a", 1)
-  assert_eq(c.get("a") ?? 0, 1)
+  assert_eq(c.len(), 1)
 }
 
-// A keeper stopped by its memory limit starts again, empty. It still knows
-// its size, and who listens.
-fn test_a_keeper_that_holds_too_much() {
-  let c: cache.Cache[Int, String] = cache.with(cache.Settings(entries: 0, memory: "2 MB", wait: 1_000))
+// The keeper dies when it answers on a channel that's closed.
+fn end_keeper[V](c: cache.Cache[Int, V]) {
+  let closed: Channel[List[Int]] = channel()
+  closed.close()
+  c.inbox.send(cache.Order(closed))
+}
+
+// A keeper that died starts again, empty. It still knows its size, and who
+// listens.
+fn test_a_keeper_that_starts_again() {
+  let c: cache.Cache[Int, String] = cache.with(cache.Settings(entries: 0, wait: 1_000))
   let left: Channel[Int] = channel()
   c.on_leave(fn(key, value, why) => left.send(key))
-  c.resize(5_000, 0)
+  c.resize(3, 0)
+  c.put_with(1, "before", cache.Keep(tags: ["drinks"]))
+  assert_eq(c.len(), 1)
 
-  for i in 0..5_000 {
-    c.set(i, "x".repeat(1_000))
+  end_keeper(c)
+  time.sleep(100)
+  assert_eq(c.len(), 0)
+  assert(not c.has(1)) // its tags are lost, so it goes too
+
+  for i in 0..5 {
+    c.set(i, "after")
   }
-  time.sleep(100)
+  assert_eq(c.len(), 3)
+  assert_eq(c.table.len(), 3)
   c.set(-1, "small")
-  time.sleep(100)
-  assert_eq(c.get(-1) ?? "", "small")
-  assert(c.len() < 5_000, "nothing was lost: {c.len()}")
 
   c.forget(-1)
   var key = 0
@@ -389,16 +406,51 @@ fn test_a_keeper_that_holds_too_much() {
   assert_eq(key, -1)
 }
 
-fn test_a_cache_that_does_not_answer_is_an_empty_one() {
+// The values are in the table: without its keeper, a cache still gives them.
+// It can't let anybody wait for a computation, forget, or lock.
+fn test_a_cache_that_does_not_answer_still_reads() {
   // No keeper reads these channels.
   let inbox: Channel[cache.Ask[String, Int]] = channel()
   let errands: Channel[cache.Errand[String, Int]] = channel()
-  let c: cache.Cache[String, Int] = cache.Cache(cache.Settings(wait: 10, patience: 25), inbox, errands)
+  let c: cache.Cache[String, Int] = cache.Cache(
+    cache.Settings(wait: 10, patience: 25),
+    inbox,
+    errands,
+    shared.table(),
+    shared.table(),
+    channel()
+  )
   c.set("latte", 525)
-  assert_eq(c.get("latte") ?? -1, -1)
+  assert_eq(c.get("latte") ?? -1, 525)
   assert(not c.add("latte", 1, 60_000))
+  assert(not c.forget("latte"))
   assert(not c.lock("a", 0).get())
+  assert_eq(c.keys().len(), 0)
   assert_eq(cache.increment(c, "n", 3), 3)
-  assert_eq(c.remember("latte", 60_000, fn() => 550) ?? 0, 550)
+  assert_eq(c.remember("mocha", 60_000, fn() => 550) ?? 0, 550)
   assert_eq(process.stats().crashed, 0)
+}
+
+fn bad_memory(size: String) {
+  let c: cache.Cache[Int, Int] = cache.with(cache.Settings(memory: size))
+  c.set(1, 1)
+}
+
+// Who makes the cache is told, and not its keeper.
+fn test_a_size_of_memory_that_is_none() {
+  for size in ["a lot", "MB", "0 KB", "-5 MB"] {
+    match (spawn bad_memory(size)).wait() {
+      Crashed(reason) -> assert(reason.contains("Settings.memory is a size like"), reason)
+      _ -> panic("{size} was accepted")
+    }
+  }
+}
+
+fn test_a_pull_is_told() {
+  let c = new_prices()
+  let left: Channel[String] = channel()
+  c.on_leave(fn(key, value, why) => left.send("{key} {value} {why}"))
+  c.set("a", 1)
+  assert_eq(c.pull("a") ?? 0, 1)
+  assert_eq(left.receive() ?? "", "a 1 forgotten")
 }
