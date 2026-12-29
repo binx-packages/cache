@@ -1,6 +1,6 @@
 # cache
 
-A program's memory cache, for [BinX](https://binx-lang.org): values that are slow to get, kept for a while, for all the processes of the program. If you know Laravel's `Cache`, you know this one.
+A program's memory cache, for [BinX](https://binx-lang.org): values that are slow to get, kept for a while, for all the processes of the program.
 
 ```binx
 import cache
@@ -47,7 +47,7 @@ It needs a BinX whose `shared.Table` has `limit` and `claim`.
 - [Another place for the entries](#another-place-for-the-entries)
 - [All the settings](#all-the-settings)
 - [How it works, and what a question costs](#how-it-works-and-what-a-question-costs)
-- [Compared with Go, Rust and Laravel](#compared-with-go-rust-and-laravel)
+- [Compared with other libraries](#compared-with-other-libraries)
 - [Limits](#limits)
 - [Tests](#tests)
 
@@ -497,7 +497,7 @@ Measured on an Apple M1 with 8 cores, Go 1.26, golang-lru 2.0.7, ristretto 2.4.2
 
 `bench/run.sh` repeats all of this.
 
-## Compared with Go, Rust and Laravel
+## Compared with other libraries
 
 | | cache | moka | lru (Rust) | golang-lru | ristretto | Laravel |
 |---|---|---|---|---|---|---|
